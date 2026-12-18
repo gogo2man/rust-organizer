@@ -20,6 +20,10 @@ const HIGHLIGHT: Color32 = Color32::from_rgb(0xff, 0xe8, 0x8a);
 
 const TURN_SECS: f64 = 0.35;
 
+pub(crate) fn start_turn_pub(app: &mut OrganizerApp, ctx: &egui::Context, forward: bool) {
+    app.start_turn(ctx, forward);
+}
+
 /// How the calendar spread is laid out.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CalView {
@@ -408,6 +412,9 @@ impl OrganizerApp {
                     self.selected = t;
                     self.month = t.with_day(1).unwrap();
                     self.start_turn(ui.ctx(), fwd);
+                }
+                if ui.button("跳到…").on_hover_text("跳到任何一天 (Ctrl+G)").clicked() {
+                    self.goto = Some((String::new(), String::new()));
                 }
                 for (v, label, tip) in [
                     (CalView::FullMonth, "整月", "整個月的行事曆攤開在兩頁"),

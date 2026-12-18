@@ -122,6 +122,18 @@ fn parse_time(s: &str) -> Option<NaiveTime> {
     NaiveTime::parse_from_str(&s, "%H:%M").ok()
 }
 
+/// Parse a date typed by the user (2021-03-15, 2021/3/15, 20210315, 2021-03, 2021).
+fn parse_day_input(s: &str, end: bool) -> Result<NaiveDate, String> {
+    let k = or3export::export::parse_day(s, end)?;
+    NaiveDate::from_ymd_opt((k / 10000) as i32, k / 100 % 100, k % 100).ok_or_else(|| format!("看不懂的日期：{s}"))
+}
+
+pub struct PurgeForm {
+    from: String,
+    to: String,
+    confirm: bool,
+}
+
 pub struct RangeExport {
     file: Option<std::path::PathBuf>,
     from: String,
@@ -163,6 +175,8 @@ pub struct OrganizerApp {
     view_event: Option<Event>,
     subs_open: bool,
     range_export: Option<RangeExport>,
+    goto: Option<(String, String)>,
+    purge: Option<PurgeForm>,
     new_sub_name: String,
     new_sub_url: String,
     sync_tx: std::sync::mpsc::Sender<(u64, Result<Vec<crate::ics::Occurrence>, String>)>,
@@ -187,6 +201,8 @@ impl OrganizerApp {
             view_event: None,
             subs_open: false,
             range_export: None,
+            goto: None,
+            purge: None,
             new_sub_name: String::new(),
             new_sub_url: String::new(),
             sync_tx,
@@ -476,6 +492,160 @@ impl OrganizerApp {
             self.sync_started.remove(&id);
             self.touch(ctx);
         }
+    }
+
+    pub(crate) fn go_to(&mut self, ctx: &egui::Context, d: NaiveDate) {
+        let fwd = d > self.selected;
+        self.tab = Tab::Calendar;
+        self.selected = d;
+        self.month = d.with_day(1).unwrap();
+        planner::start_turn_pub(self, ctx, fwd);
+    }
+
+    fn goto_window(&mut self, ctx: &egui::Context) {
+        let Some((mut text, mut err)) = self.goto.take() else { return };
+        let mut open = true;
+        let mut go: Option<NaiveDate> = None;
+        egui::Window::new("跳到日期").anchor(egui::Align2::CENTER_TOP, [0.0, 80.0]).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let r = ui.add(egui::TextEdit::singleline(&mut text).hint_text("例如 2021-03-15").desired_width(160.0));
+                if !r.has_focus() && !r.lost_focus() {
+                    r.request_focus();
+                }
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.button("前往").clicked() || enter {
+                    match parse_day_input(&text, false) {
+                        Ok(d) => go = Some(d),
+                        Err(e) => err = e,
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                for (label, days) in [("一年前", -365i64), ("一個月前", -30), ("今天", 0), ("下個月", 30)] {
+                    if ui.small_button(label).clicked() {
+                        go = Some(if days == 0 { today() } else if days.abs() == 365 { add_months(today(), -12) } else { add_months(today(), days.signum() as i32) });
+                    }
+                }
+            });
+            ui.label(RichText::new("可輸入 2021-03-15、2021/3/15、20210315、2021-03（該月 1 日）或 2021。").size(12.0).weak());
+            if !err.is_empty() {
+                ui.colored_label(egui::Color32::from_rgb(0xb2, 0x2e, 0x2e), &err);
+            }
+        });
+        if let Some(d) = go {
+            self.go_to(ctx, d);
+            return;
+        }
+        if open && !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.goto = Some((text, err));
+        }
+    }
+
+    fn purge_window(&mut self, ctx: &egui::Context) {
+        let Some(mut f) = self.purge.take() else { return };
+        let mut open = true;
+        let mut cancel = false;
+        let mut delete = false;
+        let from = if f.from.trim().is_empty() { Ok(NaiveDate::MIN) } else { parse_day_input(&f.from, false) };
+        let to = if f.to.trim().is_empty() { Err("請填結束日期".to_string()) } else { parse_day_input(&f.to, true) };
+        let range = match (&from, &to) {
+            (Ok(a), Ok(b)) if a <= b => Ok((*a, *b)),
+            (Ok(_), Ok(_)) => Err("開始日期晚於結束日期".to_string()),
+            (Err(e), _) | (_, Err(e)) => Err(e.clone()),
+        };
+        let matches: Vec<&Event> = match &range {
+            Ok((a, b)) => self.data.events.iter().filter(|e| e.source.is_none() && e.date >= *a && e.date <= *b).collect(),
+            Err(_) => vec![],
+        };
+        let n = matches.len();
+        let sample: Vec<String> = matches.iter().take(3).map(|e| format!("{} {}", e.date.format("%Y-%m-%d"), e.title)).collect();
+        egui::Window::new("刪除一段時間的行事曆").anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).default_width(420.0).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            ui.label("刪除開始日期落在這段時間內的行程（日曆和計畫表）。待辦事項、通訊錄、記事本、紀念日不受影響。");
+            ui.add_space(4.0);
+            egui::Grid::new("purge_grid").num_columns(2).spacing([8.0, 8.0]).show(ui, |ui| {
+                ui.label("開始日期");
+                if ui.add(egui::TextEdit::singleline(&mut f.from).hint_text("空白 = 最早").desired_width(120.0)).changed() {
+                    f.confirm = false;
+                }
+                ui.end_row();
+                ui.label("結束日期");
+                if ui.add(egui::TextEdit::singleline(&mut f.to).hint_text("例如 2021-12-31").desired_width(120.0)).changed() {
+                    f.confirm = false;
+                }
+                ui.end_row();
+                ui.label("");
+                ui.horizontal(|ui| {
+                    let y = today().year();
+                    for (label, last) in [(format!("到 {} 年底", y - 2), y - 2), (format!("到 {} 年底", y - 1), y - 1)] {
+                        if ui.small_button(label).clicked() {
+                            f.from.clear();
+                            f.to = format!("{last}-12-31");
+                            f.confirm = false;
+                        }
+                    }
+                });
+                ui.end_row();
+            });
+            match &range {
+                Ok(_) => {
+                    ui.label(RichText::new(format!("符合的行程：{n} 筆")).strong());
+                    for s in &sample {
+                        ui.label(RichText::new(format!("・{s}")).size(12.0).weak());
+                    }
+                    if n > sample.len() {
+                        ui.label(RichText::new("・…").size(12.0).weak());
+                    }
+                }
+                Err(e) if !f.to.trim().is_empty() || !f.from.trim().is_empty() => {
+                    ui.colored_label(egui::Color32::from_rgb(0xb2, 0x2e, 0x2e), e);
+                }
+                Err(_) => {}
+            }
+            ui.label(RichText::new("Google 日曆訂閱的行程不會被刪除。刪除前會自動把目前的資料另存一份備份檔。").size(12.0).weak());
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if !f.confirm {
+                    if ui.add_enabled(n > 0, egui::Button::new(format!("刪除 {n} 筆…"))).clicked() {
+                        f.confirm = true;
+                    }
+                } else {
+                    ui.colored_label(egui::Color32::from_rgb(0xb2, 0x2e, 0x2e), format!("確定要刪除這 {n} 筆行程嗎？"));
+                    if ui.button("確定刪除").clicked() {
+                        delete = true;
+                    }
+                }
+                if ui.button("取消").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if delete {
+            if let Ok((a, b)) = range {
+                match self.purge_events(a, b) {
+                    Ok((removed, backup)) => {
+                        self.message = Some(("已刪除".into(), format!("已刪除 {removed} 筆行程。\n\n刪除前的資料備份在：\n{}", backup.display())));
+                    }
+                    Err(e) => self.message = Some(("刪除失敗".into(), e)),
+                }
+            }
+            return;
+        }
+        if open && !cancel {
+            self.purge = Some(f);
+        }
+    }
+
+    /// Back up the data file, then remove local events whose start date is in [a, b].
+    fn purge_events(&mut self, a: NaiveDate, b: NaiveDate) -> Result<(usize, std::path::PathBuf), String> {
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let backup = self.store.file.with_file_name(format!("organizer-data.刪除前-{stamp}.json"));
+        let json = serde_json::to_vec_pretty(&self.data).map_err(|e| e.to_string())?;
+        std::fs::write(&backup, json).map_err(|e| format!("無法寫入備份 {}：{e}", backup.display()))?;
+        let before = self.data.events.len();
+        self.data.events.retain(|e| e.source.is_some() || e.date < a || e.date > b);
+        let removed = before - self.data.events.len();
+        self.save_now();
+        Ok((removed, backup))
     }
 
     fn range_export_window(&mut self, ctx: &egui::Context) {
@@ -933,6 +1103,10 @@ impl eframe::App for OrganizerApp {
                         let file = self.range_export.take().and_then(|r| r.file);
                         self.range_export = Some(RangeExport { file, from: first.format("%Y-%m-%d").to_string(), to: last.format("%Y-%m-%d").to_string(), big5: true, from_book: true, include_subs: false });
                     }
+                    if ui.button("刪除一段時間的行事曆…").clicked() {
+                        ui.close();
+                        self.purge = Some(PurgeForm { from: String::new(), to: String::new(), confirm: false });
+                    }
                     if ui.button("匯出日曆與紀念日 (.ics)…").clicked() {
                         ui.close();
                         self.export_ics_dialog();
@@ -966,6 +1140,11 @@ impl eframe::App for OrganizerApp {
                             self.cal_view = v;
                         }
                     }
+                    ui.separator();
+                    if ui.button("跳到日期…    Ctrl+G").clicked() {
+                        ui.close();
+                        self.goto = Some((String::new(), String::new()));
+                    }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if !self.search.is_empty() && ui.small_button("✕").clicked() {
@@ -994,6 +1173,11 @@ impl eframe::App for OrganizerApp {
         self.view_event_window(&ctx);
         self.subs_window(&ctx);
         self.range_export_window(&ctx);
+        self.goto_window(&ctx);
+        self.purge_window(&ctx);
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::G)) {
+            self.goto = Some((String::new(), String::new()));
+        }
         self.anniv_window(&ctx);
         self.dialogs(&ctx);
 

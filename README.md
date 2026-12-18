@@ -15,6 +15,8 @@
 * 也可以用「檔案 → 匯入 .ics 檔」一次性匯入 Google 日曆匯出的 .ics（匯入後可編輯，不會同步）。
 * 「檔案 → 依日期區段匯出（給 Organizer 97）…」：預設匯出**手帳裡的資料**（日曆、待辦事項依日期區段；通訊錄、記事本、紀念日全部），輸出 CALENDAR.DBF、TODO.DBF、ADDRESS.DBF、NOTEPAD.DBF＋.DBT、ANNIV.DBF（和 Organizer 97 自己的 dBASE 匯出相同格式：欄位名稱是中文、日期是文字、說明放在 .DBT 備忘欄，Big5），可在 Organizer 97 用「匯入」讀進新檔後另存 .OR3。也可以改選「其他 .OR3 檔」：選一個 .OR3 檔和開始／結束日期，把那段時間的資料匯出成 CSV、.ics、.vcf 和文字檔（和 or3export 相同）。勾選「給 Organizer 97 匯入用」會另外在 `dbf\` 資料夾輸出 dBASE III 檔（CALENDAR.DBF、PLANNER.DBF、TODO.DBF、ADDRESS.DBF、NOTEPAD.DBF＋.DBT、ANNIV.DBF、CALLS.DBF，Big5）；要做成只含這段日期的新 .OR3，就在 Organizer 97 開新檔、用「檔案 → 匯入」選 dBASE 格式匯入這些檔案再存檔。日期與時間分成兩個欄位（例如 START_D、START_T），匯入時對應到開始日期、開始時間。
 * 「檔案 → 匯出日曆與紀念日 (.ics)」可匯入 Google 日曆、Outlook、手機行事曆。
+* 日曆右上角可切換「週」「月」「整月」，「跳到…」（或 Ctrl+G、選單「檢視 → 跳到日期…」）可直接跳到任何一天。
+* 「檔案 → 刪除一段時間的行事曆…」：刪除開始日期在指定區段內的行程（Google 訂閱行程除外），刪除前會先把資料另存成 `organizer-data.刪除前-時間.json` 備份。
 * 日曆右上角可切換「週」「月」「整月」。整月模式把整個月攤在左右兩頁（日～三在左、四～六和備忘欄在右），備忘欄列出本月的節日、節氣與紀念日。農曆與節氣支援 1901–2100 年。
 * 注意：資料檔是未加密的純文字 JSON。
 

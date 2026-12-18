@@ -26,3 +26,14 @@ cargo build --release
 rustup target add x86_64-pc-windows-gnu
 cargo build --release --target x86_64-pc-windows-gnu
 ```
+
+## 安裝程式
+
+`installer/organizer.nsi`（NSIS 3）會產生 `target/RustOrganizer-Setup-<版本>.exe`：
+
+```
+cargo build --release --target x86_64-pc-windows-gnu
+makensis installer/organizer.nsi
+```
+
+安裝到 `%LOCALAPPDATA%\Programs\RustOrganizer`（不需要系統管理員權限），建立開始功能表與桌面捷徑；資料檔 `organizer-data.json` 會放在同一個資料夾。解除安裝只移除程式檔，保留資料。

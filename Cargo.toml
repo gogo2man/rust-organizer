@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = ["or3", "or3export", "organizer"]
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true

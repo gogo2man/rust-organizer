@@ -1,0 +1,1058 @@
+//! The user interface.
+
+use crate::model::*;
+use chrono::{Datelike, Duration, NaiveDate, NaiveTime, Weekday};
+use eframe::egui::{self, Color32, RichText};
+
+mod planner;
+pub use planner::paper_visuals;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Calendar,
+    Todo,
+    Contacts,
+    Notepad,
+    Anniversary,
+}
+
+impl Tab {
+    const ALL: [Tab; 5] = [Tab::Calendar, Tab::Todo, Tab::Contacts, Tab::Notepad, Tab::Anniversary];
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Calendar => "日曆",
+            Tab::Todo => "待辦事項",
+            Tab::Contacts => "通訊錄",
+            Tab::Notepad => "記事本",
+            Tab::Anniversary => "紀念日",
+        }
+    }
+    fn color(self) -> Color32 {
+        match self {
+            Tab::Calendar => Color32::from_rgb(0x6f, 0x9c, 0xd6),
+            Tab::Todo => Color32::from_rgb(0x7f, 0xbf, 0x86),
+            Tab::Contacts => Color32::from_rgb(0xe8, 0xb4, 0x5c),
+            Tab::Notepad => Color32::from_rgb(0xb3, 0x92, 0xd6),
+            Tab::Anniversary => Color32::from_rgb(0xe6, 0x86, 0x9a),
+        }
+    }
+}
+
+
+/// Form state for the event editor window.
+struct EventForm {
+    id: Option<u64>,
+    title: String,
+    date: String,
+    end_date: String,
+    all_day: bool,
+    start: String,
+    end: String,
+    category: String,
+    notes: String,
+    error: String,
+}
+
+impl EventForm {
+    fn new(date: NaiveDate) -> Self {
+        EventForm {
+            id: None,
+            title: String::new(),
+            date: date.to_string(),
+            end_date: date.to_string(),
+            all_day: false,
+            start: "09:00".into(),
+            end: "10:00".into(),
+            category: String::new(),
+            notes: String::new(),
+            error: String::new(),
+        }
+    }
+    fn from(e: &Event) -> Self {
+        EventForm {
+            id: Some(e.id),
+            title: e.title.clone(),
+            date: e.date.to_string(),
+            end_date: e.end_date.to_string(),
+            all_day: e.start.is_none(),
+            start: e.start.map(|t| t.format("%H:%M").to_string()).unwrap_or_else(|| "09:00".into()),
+            end: e.end.map(|t| t.format("%H:%M").to_string()).unwrap_or_else(|| "10:00".into()),
+            category: e.category.clone(),
+            notes: e.notes.clone(),
+            error: String::new(),
+        }
+    }
+    fn build(&self, id: u64) -> Result<Event, String> {
+        let date = parse_date(&self.date).ok_or("開始日期格式應為 YYYY-MM-DD")?;
+        let end_date = if self.end_date.trim().is_empty() { date } else { parse_date(&self.end_date).ok_or("結束日期格式應為 YYYY-MM-DD")? };
+        if end_date < date {
+            return Err("結束日期不能早於開始日期".into());
+        }
+        let (start, end) = if self.all_day {
+            (None, None)
+        } else {
+            let s = parse_time(&self.start).ok_or("開始時間格式應為 HH:MM")?;
+            let e = parse_time(&self.end).ok_or("結束時間格式應為 HH:MM")?;
+            if end_date == date && e < s {
+                return Err("結束時間不能早於開始時間".into());
+            }
+            (Some(s), Some(e))
+        };
+        if self.title.trim().is_empty() {
+            return Err("請輸入標題".into());
+        }
+        Ok(Event { id, title: self.title.trim().into(), date, start, end_date, end, notes: self.notes.clone(), category: self.category.trim().into(), source: None })
+    }
+}
+
+struct AnnivForm {
+    id: Option<u64>,
+    title: String,
+    date: String,
+    yearly: bool,
+    error: String,
+}
+
+fn parse_date(s: &str) -> Option<NaiveDate> {
+    let s = s.trim().replace('/', "-");
+    NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok()
+}
+fn parse_time(s: &str) -> Option<NaiveTime> {
+    let s = s.trim().replace('：', ":");
+    NaiveTime::parse_from_str(&s, "%H:%M").ok()
+}
+
+pub struct RangeExport {
+    file: Option<std::path::PathBuf>,
+    from: String,
+    to: String,
+    big5: bool,
+    /// Export the planner's own data (true) or another .OR3 file (false).
+    from_book: bool,
+    include_subs: bool,
+}
+
+pub struct OrganizerApp {
+    store: Store,
+    data: Data,
+    dirty_since: Option<f64>,
+    status: String,
+    tab: Tab,
+    search: String,
+    // calendar
+    month: NaiveDate,
+    selected: NaiveDate,
+    event_form: Option<EventForm>,
+    // todo
+    new_todo: String,
+    editing_todo: Option<u64>,
+    // contacts
+    contact_filter: String,
+    selected_contact: Option<u64>,
+    // notes
+    selected_note: Option<u64>,
+    note_filter: String,
+    // anniversaries
+    anniv_form: Option<AnnivForm>,
+    // dialogs
+    message: Option<(String, String)>,
+    confirm_delete: Option<(Tab, u64, String)>,
+    // planner look
+    cal_view: planner::CalView,
+    // calendar subscriptions
+    view_event: Option<Event>,
+    subs_open: bool,
+    range_export: Option<RangeExport>,
+    new_sub_name: String,
+    new_sub_url: String,
+    sync_tx: std::sync::mpsc::Sender<(u64, Result<Vec<crate::ics::Occurrence>, String>)>,
+    sync_rx: std::sync::mpsc::Receiver<(u64, Result<Vec<crate::ics::Occurrence>, String>)>,
+    syncing: std::collections::HashSet<u64>,
+    sync_started: std::collections::HashMap<u64, f64>,
+    /// Page-turn animation: (start time, forward).
+    turn: Option<(f64, bool)>,
+    hand: egui::FontFamily,
+}
+
+impl OrganizerApp {
+    pub fn new(hand: egui::FontFamily) -> Self {
+        let store = Store::locate();
+        let (data, status) = match store.load() {
+            Ok(d) => (d, format!("資料檔：{}", store.file.display())),
+            Err(e) => (Data::default(), e),
+        };
+        let t = today();
+        let (sync_tx, sync_rx) = std::sync::mpsc::channel();
+        OrganizerApp {
+            view_event: None,
+            subs_open: false,
+            range_export: None,
+            new_sub_name: String::new(),
+            new_sub_url: String::new(),
+            sync_tx,
+            sync_rx,
+            syncing: Default::default(),
+            sync_started: Default::default(),
+            store,
+            data,
+            dirty_since: None,
+            status,
+            tab: Tab::Calendar,
+            search: String::new(),
+            month: t.with_day(1).unwrap(),
+            selected: t,
+            event_form: None,
+            new_todo: String::new(),
+            editing_todo: None,
+            contact_filter: String::new(),
+            selected_contact: None,
+            selected_note: None,
+            note_filter: String::new(),
+            anniv_form: None,
+            message: None,
+            confirm_delete: None,
+            cal_view: planner::CalView::Week,
+            turn: None,
+            hand,
+        }
+    }
+
+    fn touch(&mut self, ctx: &egui::Context) {
+        if self.dirty_since.is_none() {
+            self.dirty_since = Some(ctx.input(|i| i.time));
+        }
+    }
+
+    fn save_now(&mut self) {
+        match self.store.save(&self.data) {
+            Ok(()) => {
+                self.dirty_since = None;
+                self.status = format!("已儲存 {}", now().format("%H:%M:%S"));
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn import_dialog(&mut self, ctx: &egui::Context) {
+        let Some(path) = rfd::FileDialog::new().add_filter("Lotus Organizer", &["or3", "OR3", "or4", "OR4", "or5", "OR5", "org", "ORG"]).add_filter("所有檔案", &["*"]).pick_file() else {
+            return;
+        };
+        let res = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|raw| import_or3(&mut self.data, &raw, &self.store.attachments));
+        match res {
+            Ok(r) => {
+                self.touch(ctx);
+                self.save_now();
+                self.message = Some((
+                    "匯入完成".into(),
+                    format!(
+                        "從 {} 匯入：\n\n行程 {} 筆\n待辦事項 {} 筆\n通訊錄 {} 筆\n記事本 {} 頁\n紀念日 {} 筆\n\n已存在而略過 {} 筆",
+                        path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+                        r.events,
+                        r.todos,
+                        r.contacts,
+                        r.notes,
+                        r.anniversaries,
+                        r.skipped_duplicates
+                    ),
+                ));
+            }
+            Err(e) => self.message = Some(("匯入失敗".into(), e)),
+        }
+    }
+
+    fn import_ics_dialog(&mut self, ctx: &egui::Context) {
+        let Some(path) = rfd::FileDialog::new().add_filter("iCalendar", &["ics", "ICS"]).add_filter("所有檔案", &["*"]).pick_file() else {
+            return;
+        };
+        match std::fs::read(&path) {
+            Ok(b) => {
+                let text = String::from_utf8_lossy(&b);
+                if !text.contains("BEGIN:VCALENDAR") {
+                    self.message = Some(("匯入失敗".into(), "這不是 iCalendar (.ics) 檔案。".into()));
+                    return;
+                }
+                let (added, skipped) = import_ics(&mut self.data, &text);
+                self.touch(ctx);
+                self.message = Some(("匯入完成".into(), format!("加入 {added} 筆行程，已存在而略過 {skipped} 筆。")));
+            }
+            Err(e) => self.message = Some(("匯入失敗".into(), e.to_string())),
+        }
+    }
+
+    /// Downloads a subscribed calendar in the background.
+    fn start_sync(&mut self, ctx: &egui::Context, id: u64) {
+        let Some(sub) = self.data.subscriptions.iter().find(|s| s.id == id) else { return };
+        if !self.syncing.insert(id) {
+            return;
+        }
+        self.sync_started.insert(id, ctx.input(|i| i.time));
+        let url = sub.url.clone();
+        let tx = self.sync_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = crate::ics::fetch(&url).map(|text| {
+                let evs = crate::ics::parse(&text);
+                let (from, to) = feed_window();
+                crate::ics::occurrences(&evs, from, to)
+            });
+            let _ = tx.send((id, res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_sync(&mut self, ctx: &egui::Context) {
+        while let Ok((id, res)) = self.sync_rx.try_recv() {
+            self.syncing.remove(&id);
+            if !self.data.subscriptions.iter().any(|s| s.id == id) {
+                continue; // removed meanwhile
+            }
+            let n = match &res {
+                Ok(occ) => Some(apply_feed(&mut self.data, id, occ)),
+                Err(_) => None,
+            };
+            if let Some(s) = self.data.subscriptions.iter_mut().find(|s| s.id == id) {
+                match res {
+                    Ok(_) => {
+                        s.last_sync = Some(now());
+                        s.last_error.clear();
+                        s.event_count = n.unwrap_or(0);
+                        self.status = format!("已更新「{}」：{} 筆行程", s.name, s.event_count);
+                    }
+                    Err(e) => {
+                        s.last_error = e.clone();
+                        self.status = format!("「{}」更新失敗：{e}", s.name);
+                    }
+                }
+            }
+            self.touch(ctx);
+        }
+        // Refresh every 30 minutes while the planner is open.
+        let t = ctx.input(|i| i.time);
+        let due: Vec<u64> = self
+            .data
+            .subscriptions
+            .iter()
+            .filter(|s| self.sync_started.get(&s.id).is_none_or(|started| t - started > 30.0 * 60.0))
+            .map(|s| s.id)
+            .collect();
+        for id in due {
+            self.start_sync(ctx, id);
+        }
+        if !self.data.subscriptions.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_secs(60));
+        }
+    }
+
+    pub(crate) fn event_color(&self, e: &Event) -> Option<Color32> {
+        let src = e.source?;
+        self.data.subscriptions.iter().find(|s| s.id == src).map(|s| Color32::from_rgb(s.color[0], s.color[1], s.color[2]))
+    }
+
+    pub(crate) fn open_event(&mut self, e: Event) {
+        if e.source.is_some() {
+            self.view_event = Some(e);
+        } else {
+            self.event_form = Some(EventForm::from(&e));
+        }
+    }
+
+    fn view_event_window(&mut self, ctx: &egui::Context) {
+        let Some(e) = self.view_event.clone() else { return };
+        let src = e.source.and_then(|id| self.data.subscriptions.iter().find(|s| s.id == id)).map(|s| s.name.clone()).unwrap_or_default();
+        let mut open = true;
+        let mut close = false;
+        egui::Window::new("行程").open(&mut open).collapsible(false).resizable(true).default_width(360.0).show(ctx, |ui| {
+            ui.heading(&e.title);
+            let when = match (e.start, e.end) {
+                (Some(s), Some(en)) if e.end_date != e.date => format!("{} {} – {} {}", e.date, s.format("%H:%M"), e.end_date, en.format("%H:%M")),
+                (Some(s), Some(en)) => format!("{}　{} – {}", e.date, s.format("%H:%M"), en.format("%H:%M")),
+                (Some(s), None) => format!("{}　{}", e.date, s.format("%H:%M")),
+                _ if e.end_date != e.date => format!("{} – {}（整天）", e.date, e.end_date),
+                _ => format!("{}（整天）", e.date),
+            };
+            ui.label(when);
+            if !e.notes.is_empty() {
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                    ui.label(&e.notes);
+                });
+            }
+            ui.separator();
+            ui.weak(format!("來自訂閱的日曆「{src}」，請到原本的日曆修改。"));
+            if ui.button("關閉").clicked() {
+                close = true;
+            }
+        });
+        if !open || close {
+            self.view_event = None;
+        }
+    }
+
+    fn subs_window(&mut self, ctx: &egui::Context) {
+        if !self.subs_open {
+            return;
+        }
+        let mut open = true;
+        let mut remove: Option<u64> = None;
+        let mut refresh: Option<u64> = None;
+        let mut add = false;
+        egui::Window::new("Google 日曆訂閱").open(&mut open).collapsible(false).resizable(true).default_width(520.0).show(ctx, |ui| {
+            ui.label("把 Google 日曆的行程顯示在手帳上（唯讀，開著程式時每 30 分鐘自動更新）。");
+            egui::CollapsingHeader::new("怎麼取得網址？").default_open(self.data.subscriptions.is_empty()).show(ui, |ui| {
+                ui.label("1. 在電腦瀏覽器開啟 Google 日曆，點右上角齒輪 →「設定」。");
+                ui.label("2. 左邊「我的日曆的設定」點選要顯示的日曆。");
+                ui.label("3. 往下找到「整合日曆」→「iCal 格式的私人網址」，按複製。");
+                ui.label("4. 貼到下面的「網址」欄，按「加入」。");
+                ui.weak("這個私人網址等同密碼，任何拿到的人都能看到這個日曆，不要分享給別人。");
+            });
+            ui.separator();
+            if self.data.subscriptions.is_empty() {
+                ui.weak("還沒有訂閱任何日曆。");
+            }
+            egui::Grid::new("subs").num_columns(4).spacing([10.0, 6.0]).show(ui, |ui| {
+                for s in &self.data.subscriptions {
+                    let c = Color32::from_rgb(s.color[0], s.color[1], s.color[2]);
+                    ui.label(RichText::new("■").color(c));
+                    ui.label(RichText::new(&s.name).strong());
+                    let st = if self.syncing.contains(&s.id) {
+                        RichText::new("更新中…")
+                    } else if !s.last_error.is_empty() {
+                        RichText::new(format!("錯誤：{}", s.last_error)).color(Color32::RED)
+                    } else if let Some(t) = s.last_sync {
+                        RichText::new(format!("{} 筆，{} 更新", s.event_count, t.format("%m/%d %H:%M"))).weak()
+                    } else {
+                        RichText::new("尚未更新").weak()
+                    };
+                    ui.label(st);
+                    ui.horizontal(|ui| {
+                        if ui.small_button("立即更新").clicked() {
+                            refresh = Some(s.id);
+                        }
+                        if ui.small_button(RichText::new("移除").color(Color32::RED)).clicked() {
+                            remove = Some(s.id);
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+            ui.separator();
+            ui.strong("加入新的日曆");
+            egui::Grid::new("newsub").num_columns(2).show(ui, |ui| {
+                ui.label("名稱");
+                ui.add(egui::TextEdit::singleline(&mut self.new_sub_name).hint_text("例如：我的 Google 日曆").desired_width(360.0));
+                ui.end_row();
+                ui.label("網址");
+                ui.add(egui::TextEdit::singleline(&mut self.new_sub_url).hint_text("https://calendar.google.com/calendar/ical/…/basic.ics").desired_width(360.0));
+                ui.end_row();
+            });
+            if ui.button("加入").clicked() {
+                add = true;
+            }
+        });
+        if !open {
+            self.subs_open = false;
+        }
+        if add {
+            let url = crate::ics::normalize_url(&self.new_sub_url);
+            if !(url.starts_with("https://") || url.starts_with("http://")) {
+                self.message = Some(("無法加入".into(), "請貼上以 https:// 開頭的 iCal 網址。".into()));
+            } else {
+                let id = self.data.new_id();
+                let color = SUB_COLORS[self.data.subscriptions.len() % SUB_COLORS.len()];
+                let name = if self.new_sub_name.trim().is_empty() { "Google 日曆".to_string() } else { self.new_sub_name.trim().to_string() };
+                self.data.subscriptions.push(Subscription { id, name, url, color, last_sync: None, last_error: String::new(), event_count: 0 });
+                self.new_sub_name.clear();
+                self.new_sub_url.clear();
+                self.touch(ctx);
+                self.start_sync(ctx, id);
+            }
+        }
+        if let Some(id) = refresh {
+            self.start_sync(ctx, id);
+        }
+        if let Some(id) = remove {
+            self.data.subscriptions.retain(|s| s.id != id);
+            self.data.events.retain(|e| e.source != Some(id));
+            self.sync_started.remove(&id);
+            self.touch(ctx);
+        }
+    }
+
+    fn range_export_window(&mut self, ctx: &egui::Context) {
+        let Some(mut r) = self.range_export.take() else { return };
+        let mut open = true;
+        let mut run = false;
+        let mut cancel = false;
+        egui::Window::new("依日期區段匯出（給 Organizer 97）").anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).default_width(460.0).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("匯出什麼：");
+                ui.radio_value(&mut r.from_book, true, "手帳裡的資料");
+                ui.radio_value(&mut r.from_book, false, "其他 .OR3 檔");
+            });
+            ui.add_space(4.0);
+            egui::Grid::new("range_grid").num_columns(2).spacing([8.0, 8.0]).show(ui, |ui| {
+                if !r.from_book {
+                ui.label(".OR3 檔案");
+                ui.horizontal(|ui| {
+                    let name = r.file.as_ref().map(|f| f.display().to_string()).unwrap_or_else(|| "（尚未選擇）".into());
+                    ui.label(name);
+                    if ui.button("選擇…").clicked() {
+                        if let Some(f) = rfd::FileDialog::new().add_filter("Lotus Organizer", &["or3", "OR3"]).pick_file() {
+                            r.file = Some(f);
+                        }
+                    }
+                });
+                ui.end_row();
+                }
+                ui.label("開始日期");
+                ui.add(egui::TextEdit::singleline(&mut r.from).hint_text("空白 = 最早").desired_width(120.0));
+                ui.end_row();
+                ui.label("結束日期");
+                ui.add(egui::TextEdit::singleline(&mut r.to).hint_text("空白 = 最後").desired_width(120.0));
+                ui.end_row();
+                ui.label("");
+                ui.horizontal(|ui| {
+                    let first = self.selected.with_day(1).unwrap();
+                    if ui.small_button(format!("{}月", first.month())).clicked() {
+                        r.from = first.format("%Y-%m-%d").to_string();
+                        r.to = (add_months(first, 1) - Duration::days(1)).format("%Y-%m-%d").to_string();
+                    }
+                    if ui.small_button(format!("{}年", first.year())).clicked() {
+                        r.from = format!("{}-01-01", first.year());
+                        r.to = format!("{}-12-31", first.year());
+                    }
+                    if ui.small_button("全部").clicked() {
+                        r.from.clear();
+                        r.to.clear();
+                    }
+                });
+                ui.end_row();
+            });
+            if r.from_book {
+                ui.checkbox(&mut r.include_subs, "包含 Google 日曆訂閱的行程");
+                ui.label(RichText::new("輸出和 Organizer 97 自己匯出相同格式的 dBASE 檔（CALENDAR.DBF、TODO.DBF、ADDRESS.DBF、NOTEPAD.DBF、ANNIV.DBF，說明與內文在同名 .DBT，Big5 中文）。做成新的 .OR3：在 Organizer 97 選「檔案 → 新增」，再用「檔案 → 匯入」選 dBASE 格式，把各個 .DBF 匯入對應的區段，最後存檔。").size(12.0).weak());
+                ui.label(RichText::new("日期可寫 2021-03-15、2021-03 或 2021。區段只套用在日曆和待辦事項（依截止日）；通訊錄、記事本、紀念日會全部匯出。").size(12.0).weak());
+            } else {
+            ui.checkbox(&mut r.big5, "給 Organizer 97 匯入用（dBASE .dbf，Big5 中文）");
+            if r.big5 {
+                ui.label(RichText::new("會多一個 dbf 資料夾（CALENDAR.DBF、PLANNER.DBF…）。做成新的 .OR3：在 Organizer 97 選「檔案 → 新增」，再用「檔案 → 匯入」選 dBASE 格式，把各個 .DBF 匯入對應的區段，最後存檔。").size(12.0).weak());
+            } else {
+                ui.label(RichText::new("輸出 UTF-8 的 .csv（Excel 可開）。").size(12.0).weak());
+            }
+            ui.label(RichText::new("日期可寫 2021-03-15、2021-03 或 2021。區段只套用在行事曆、計畫表、待辦事項、通話記錄；記事本、通訊錄、紀念日會全部匯出。").size(12.0).weak());
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(r.from_book || r.file.is_some(), egui::Button::new("匯出…")).clicked() {
+                    run = true;
+                }
+                if ui.button("取消").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if run {
+            match self.run_range_export(&r) {
+                Ok(Some(msg)) => {
+                    self.message = Some(("匯出完成".into(), msg));
+                    return;
+                }
+                Ok(None) => {}
+                Err(e) => self.message = Some(("匯出失敗".into(), e)),
+            }
+        }
+        if open && !cancel {
+            self.range_export = Some(r);
+        }
+    }
+
+    /// Returns Ok(None) when the user cancelled the folder picker.
+    fn run_range_export(&mut self, r: &RangeExport) -> Result<Option<String>, String> {
+        use or3export::export;
+        if r.from_book {
+            return self.run_book_export(r);
+        }
+        let file = r.file.clone().ok_or("請先選擇 .OR3 檔案")?;
+        let from = if r.from.trim().is_empty() { None } else { Some(export::parse_day(&r.from, false)?) };
+        let to = if r.to.trim().is_empty() { None } else { Some(export::parse_day(&r.to, true)?) };
+        let range = match (from, to) {
+            (None, None) => None,
+            (f, t) => Some((f.unwrap_or(0), t.unwrap_or(u32::MAX))),
+        };
+        if let Some((f, t)) = range {
+            if f > t {
+                return Err("開始日期晚於結束日期".into());
+            }
+        }
+        let start_dir = file.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let Some(dir) = rfd::FileDialog::new().set_title("選擇匯出到哪個資料夾").set_directory(&start_dir).pick_folder() else {
+            return Ok(None);
+        };
+        let stem = file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "or3".into());
+        let span = match range {
+            None => "全部".to_string(),
+            Some((f, t)) => format!(
+                "{}～{}",
+                if f == 0 { "最早".into() } else { f.to_string() },
+                if t == u32::MAX { "最後".into() } else { t.to_string() }
+            ),
+        };
+        let out = dir.join(format!("{stem}_匯出_{span}"));
+        let raw = std::fs::read(&file).map_err(|e| format!("讀不到 {}：{e}", file.display()))?;
+        let db = or3::or3::Or3::open(&raw)?;
+        let opt = export::Options { out: out.clone(), big5: r.big5, raw: false, range, txt: r.big5, dbf: r.big5 };
+        let rep = export::export_all(&db, &opt).map_err(|e| format!("寫入 {} 失敗：{e}", out.display()))?;
+        open_path(&out);
+        Ok(Some(format!("共寫出 {} 個檔案到\n{}\n\n{}", rep.files, out.display(), rep.lines.join("\n"))))
+    }
+
+    fn run_book_export(&mut self, r: &RangeExport) -> Result<Option<String>, String> {
+        let parse = |s: &str, end: bool| -> Result<Option<NaiveDate>, String> {
+            if s.trim().is_empty() {
+                return Ok(None);
+            }
+            let k = or3export::export::parse_day(s, end)?;
+            Ok(NaiveDate::from_ymd_opt((k / 10000) as i32, k / 100 % 100, k % 100))
+        };
+        let (from, to) = (parse(&r.from, false)?, parse(&r.to, true)?);
+        let range = match (from, to) {
+            (None, None) => None,
+            (f, t) => Some((f.unwrap_or(NaiveDate::MIN), t.unwrap_or(NaiveDate::MAX))),
+        };
+        if let Some((f, t)) = range {
+            if f > t {
+                return Err("開始日期晚於結束日期".into());
+            }
+        }
+        let Some(dir) = rfd::FileDialog::new().set_title("選擇匯出到哪個資料夾").pick_folder() else {
+            return Ok(None);
+        };
+        let span = match range {
+            None => "全部".to_string(),
+            Some((f, t)) => format!(
+                "{}～{}",
+                if f == NaiveDate::MIN { "最早".into() } else { f.format("%Y%m%d").to_string() },
+                if t == NaiveDate::MAX { "最後".into() } else { t.format("%Y%m%d").to_string() }
+            ),
+        };
+        let out = dir.join(format!("手帳匯出_{span}"));
+        let sum = crate::book_export::export(&self.data, &out, range, r.include_subs).map_err(|e| format!("寫入 {} 失敗：{e}", out.display()))?;
+        open_path(&out);
+        Ok(Some(format!("共寫出 {} 個檔案到\n{}\n\n{}", sum.files, out.display(), sum.lines.join("\n"))))
+    }
+
+    fn export_ics_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new().set_file_name("organizer.ics").add_filter("iCalendar", &["ics"]).save_file() else {
+            return;
+        };
+        let mut s = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//rust-organizer//ZH\r\n");
+        let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+        let esc = |t: &str| t.replace('\\', "\\\\").replace(';', "\\;").replace(',', "\\,").replace("\r\n", "\\n").replace('\n', "\\n");
+        for e in self.data.events.iter().filter(|e| e.source.is_none()) {
+            s.push_str("BEGIN:VEVENT\r\n");
+            s.push_str(&format!("UID:event-{}@rust-organizer\r\nDTSTAMP:{stamp}\r\n", e.id));
+            match (e.start, e.end) {
+                (Some(st), en) => {
+                    s.push_str(&format!("DTSTART:{}\r\n", e.date.and_time(st).format("%Y%m%dT%H%M%S")));
+                    if let Some(en) = en {
+                        s.push_str(&format!("DTEND:{}\r\n", e.end_date.and_time(en).format("%Y%m%dT%H%M%S")));
+                    }
+                }
+                (None, _) => {
+                    s.push_str(&format!("DTSTART;VALUE=DATE:{}\r\n", e.date.format("%Y%m%d")));
+                    s.push_str(&format!("DTEND;VALUE=DATE:{}\r\n", (e.end_date + Duration::days(1)).format("%Y%m%d")));
+                }
+            }
+            s.push_str(&format!("SUMMARY:{}\r\n", esc(&e.title)));
+            if !e.notes.is_empty() {
+                s.push_str(&format!("DESCRIPTION:{}\r\n", esc(&e.notes)));
+            }
+            if !e.category.is_empty() {
+                s.push_str(&format!("CATEGORIES:{}\r\n", esc(&e.category)));
+            }
+            s.push_str("END:VEVENT\r\n");
+        }
+        for a in &self.data.anniversaries {
+            let y = a.year.unwrap_or(2000);
+            let Some(d) = NaiveDate::from_ymd_opt(y, a.month, a.day) else { continue };
+            s.push_str(&format!(
+                "BEGIN:VEVENT\r\nUID:anniv-{}@rust-organizer\r\nDTSTAMP:{stamp}\r\nDTSTART;VALUE=DATE:{}\r\nDTEND;VALUE=DATE:{}\r\nSUMMARY:{}\r\n{}END:VEVENT\r\n",
+                a.id,
+                d.format("%Y%m%d"),
+                (d + Duration::days(1)).format("%Y%m%d"),
+                esc(&a.title),
+                if a.yearly { "RRULE:FREQ=YEARLY\r\n" } else { "" }
+            ));
+        }
+        s.push_str("END:VCALENDAR\r\n");
+        // Fold long lines per RFC 5545.
+        let mut out = String::new();
+        for line in s.split("\r\n").filter(|l| !l.is_empty()) {
+            let mut n = 0;
+            for ch in line.chars() {
+                if n + ch.len_utf8() > 75 {
+                    out.push_str("\r\n ");
+                    n = 1;
+                }
+                out.push(ch);
+                n += ch.len_utf8();
+            }
+            out.push_str("\r\n");
+        }
+        self.status = match std::fs::write(&path, out) {
+            Ok(()) => format!("已匯出 {}", path.display()),
+            Err(e) => format!("匯出失敗：{e}"),
+        };
+    }
+
+    // ------------------------------------------------------------ calendar
+    fn event_window(&mut self, ctx: &egui::Context) {
+        let Some(form) = self.event_form.as_mut() else { return };
+        let mut open = true;
+        let mut action: Option<&str> = None;
+        egui::Window::new(if form.id.is_some() { "編輯行程" } else { "新增行程" })
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(380.0)
+            .show(ctx, |ui| {
+                egui::Grid::new("event_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                    ui.label("標題");
+                    ui.add(egui::TextEdit::singleline(&mut form.title).desired_width(260.0));
+                    ui.end_row();
+                    ui.label("開始日期");
+                    ui.add(egui::TextEdit::singleline(&mut form.date).desired_width(110.0).hint_text("YYYY-MM-DD"));
+                    ui.end_row();
+                    ui.label("結束日期");
+                    ui.add(egui::TextEdit::singleline(&mut form.end_date).desired_width(110.0).hint_text("YYYY-MM-DD"));
+                    ui.end_row();
+                    ui.label("");
+                    ui.checkbox(&mut form.all_day, "整天");
+                    ui.end_row();
+                    if !form.all_day {
+                        ui.label("時間");
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut form.start).desired_width(60.0).hint_text("HH:MM"));
+                            ui.label("到");
+                            ui.add(egui::TextEdit::singleline(&mut form.end).desired_width(60.0).hint_text("HH:MM"));
+                        });
+                        ui.end_row();
+                    }
+                    ui.label("分類");
+                    ui.add(egui::TextEdit::singleline(&mut form.category).desired_width(260.0));
+                    ui.end_row();
+                    ui.label("備註");
+                    ui.add(egui::TextEdit::multiline(&mut form.notes).desired_width(260.0).desired_rows(4));
+                    ui.end_row();
+                });
+                if !form.error.is_empty() {
+                    ui.colored_label(Color32::RED, &form.error);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("儲存").clicked() {
+                        action = Some("save");
+                    }
+                    if ui.button("取消").clicked() {
+                        action = Some("cancel");
+                    }
+                    if form.id.is_some() && ui.button(RichText::new("刪除").color(Color32::RED)).clicked() {
+                        action = Some("delete");
+                    }
+                });
+            });
+        if !open {
+            action = Some("cancel");
+        }
+        match action {
+            Some("save") => {
+                let id = form.id.unwrap_or(0);
+                match form.build(id) {
+                    Ok(mut ev) => {
+                        if form.id.is_none() {
+                            ev.id = self.data.new_id();
+                            self.data.events.push(ev.clone());
+                        } else if let Some(x) = self.data.events.iter_mut().find(|x| x.id == id) {
+                            *x = ev.clone();
+                        }
+                        self.selected = ev.date;
+                        self.month = ev.date.with_day(1).unwrap();
+                        self.event_form = None;
+                        self.touch(ctx);
+                    }
+                    Err(e) => form.error = e,
+                }
+            }
+            Some("delete") => {
+                let id = form.id.unwrap();
+                self.confirm_delete = Some((Tab::Calendar, id, form.title.clone()));
+                self.event_form = None;
+            }
+            Some("cancel") => self.event_form = None,
+            _ => {}
+        }
+    }
+    fn anniv_window(&mut self, ctx: &egui::Context) {
+        let Some(f) = self.anniv_form.as_mut() else { return };
+        let mut open = true;
+        let mut action = "";
+        egui::Window::new(if f.id.is_some() { "編輯紀念日" } else { "新增紀念日" }).open(&mut open).collapsible(false).show(ctx, |ui| {
+            egui::Grid::new("ag").num_columns(2).show(ui, |ui| {
+                ui.label("名稱");
+                ui.text_edit_singleline(&mut f.title);
+                ui.end_row();
+                ui.label("日期");
+                ui.add(egui::TextEdit::singleline(&mut f.date).hint_text("YYYY-MM-DD").desired_width(110.0));
+                ui.end_row();
+                ui.label("");
+                ui.checkbox(&mut f.yearly, "每年重複");
+                ui.end_row();
+            });
+            if !f.error.is_empty() {
+                ui.colored_label(Color32::RED, &f.error);
+            }
+            ui.horizontal(|ui| {
+                if ui.button("儲存").clicked() {
+                    action = "save";
+                }
+                if ui.button("取消").clicked() {
+                    action = "cancel";
+                }
+                if f.id.is_some() && ui.button(RichText::new("刪除").color(Color32::RED)).clicked() {
+                    action = "delete";
+                }
+            });
+        });
+        if !open {
+            action = "cancel";
+        }
+        match action {
+            "save" => match parse_date(&f.date) {
+                Some(d) if !f.title.trim().is_empty() => {
+                    let a = Anniversary { id: f.id.unwrap_or(0), title: f.title.trim().into(), month: d.month(), day: d.day(), year: Some(d.year()), yearly: f.yearly };
+                    match f.id {
+                        Some(id) => {
+                            if let Some(x) = self.data.anniversaries.iter_mut().find(|x| x.id == id) {
+                                *x = a;
+                            }
+                        }
+                        None => {
+                            let id = self.data.new_id();
+                            self.data.anniversaries.push(Anniversary { id, ..a });
+                        }
+                    }
+                    self.anniv_form = None;
+                    self.touch(ctx);
+                }
+                Some(_) => f.error = "請輸入名稱".into(),
+                None => f.error = "日期格式應為 YYYY-MM-DD".into(),
+            },
+            "delete" => {
+                self.confirm_delete = Some((Tab::Anniversary, f.id.unwrap(), f.title.clone()));
+                self.anniv_form = None;
+            }
+            "cancel" => self.anniv_form = None,
+            _ => {}
+        }
+    }
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        if let Some((title, body)) = self.message.clone() {
+            let mut close = false;
+            egui::Window::new(title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.label(body);
+                ui.add_space(8.0);
+                if ui.button("確定").clicked() {
+                    close = true;
+                }
+            });
+            if close {
+                self.message = None;
+            }
+        }
+        if let Some((tab, id, title)) = self.confirm_delete.clone() {
+            let mut answer: Option<bool> = None;
+            egui::Window::new("確認刪除").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.label(format!("確定要刪除「{title}」嗎？"));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new("刪除").color(Color32::RED)).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("取消").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            if let Some(yes) = answer {
+                if yes {
+                    match tab {
+                        Tab::Calendar => self.data.events.retain(|x| x.id != id),
+                        Tab::Todo => self.data.todos.retain(|x| x.id != id),
+                        Tab::Contacts => {
+                            self.data.contacts.retain(|x| x.id != id);
+                            self.selected_contact = None;
+                        }
+                        Tab::Notepad => {
+                            self.data.notes.retain(|x| x.id != id);
+                            self.selected_note = None;
+                        }
+                        Tab::Anniversary => self.data.anniversaries.retain(|x| x.id != id),
+                    }
+                    self.touch(ctx);
+                }
+                self.confirm_delete = None;
+            }
+        }
+    }
+}
+
+impl eframe::App for OrganizerApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
+        egui::Panel::top("menu").show(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button("檔案", |ui| {
+                    if ui.button("匯入 Lotus Organizer 檔案 (.OR3)…").clicked() {
+                        ui.close();
+                        self.import_dialog(&ctx);
+                    }
+                    if ui.button("匯入 .ics 檔（Google 日曆匯出）…").clicked() {
+                        ui.close();
+                        self.import_ics_dialog(&ctx);
+                    }
+                    if ui.button("Google 日曆訂閱…").clicked() {
+                        ui.close();
+                        self.subs_open = true;
+                    }
+                    ui.separator();
+                    if ui.button("依日期區段匯出（給 Organizer 97）…").clicked() {
+                        ui.close();
+                        let first = self.selected.with_day(1).unwrap();
+                        let last = add_months(first, 1) - Duration::days(1);
+                        let file = self.range_export.take().and_then(|r| r.file);
+                        self.range_export = Some(RangeExport { file, from: first.format("%Y-%m-%d").to_string(), to: last.format("%Y-%m-%d").to_string(), big5: true, from_book: true, include_subs: false });
+                    }
+                    if ui.button("匯出日曆與紀念日 (.ics)…").clicked() {
+                        ui.close();
+                        self.export_ics_dialog();
+                    }
+                    ui.separator();
+                    if ui.button("立即儲存").clicked() {
+                        ui.close();
+                        self.save_now();
+                    }
+                    if ui.button("開啟資料夾").clicked() {
+                        ui.close();
+                        if let Some(dir) = self.store.file.parent() {
+                            open_path(dir);
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("結束").clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+                ui.menu_button("檢視", |ui| {
+                    for (v, label) in [
+                        (planner::CalView::Week, "週計畫"),
+                        (planner::CalView::Month, "月曆＋當天時間表"),
+                        (planner::CalView::FullMonth, "整月行事曆"),
+                    ] {
+                        let on = self.tab == Tab::Calendar && self.cal_view == v;
+                        if ui.radio(on, label).clicked() {
+                            ui.close();
+                            self.tab = Tab::Calendar;
+                            self.cal_view = v;
+                        }
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !self.search.is_empty() && ui.small_button("✕").clicked() {
+                        self.search.clear();
+                    }
+                    ui.add(egui::TextEdit::singleline(&mut self.search).id_salt("global_search").hint_text("🔍 搜尋全部").desired_width(200.0));
+                });
+            });
+        });
+
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.weak(&self.status);
+                if self.dirty_since.is_some() {
+                    ui.weak("（尚未儲存）");
+                }
+            });
+        });
+
+        egui::CentralPanel::default_margins().frame(egui::Frame::NONE.fill(planner::DESK)).show(ui, |ui| {
+            self.binder(ui);
+        });
+
+        self.poll_sync(&ctx);
+        self.event_window(&ctx);
+        self.view_event_window(&ctx);
+        self.subs_window(&ctx);
+        self.range_export_window(&ctx);
+        self.anniv_window(&ctx);
+        self.dialogs(&ctx);
+
+        // Autosave a second after the last change.
+        if let Some(since) = self.dirty_since {
+            let t = ctx.input(|i| i.time);
+            if t - since > 1.0 {
+                self.save_now();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(300));
+            }
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && self.dirty_since.is_some() {
+            self.save_now();
+        }
+    }
+}
+
+impl Drop for OrganizerApp {
+    fn drop(&mut self) {
+        if self.dirty_since.is_some() {
+            let _ = self.store.save(&self.data);
+        }
+    }
+}
+
+fn add_months(d: NaiveDate, n: i32) -> NaiveDate {
+    let m0 = d.year() * 12 + d.month0() as i32 + n;
+    NaiveDate::from_ymd_opt(m0.div_euclid(12), m0.rem_euclid(12) as u32 + 1, 1).unwrap()
+}
+
+fn weekday_zh(w: Weekday) -> &'static str {
+    ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"][w.num_days_from_monday() as usize]
+}
+
+fn open_path(p: &std::path::Path) {
+    #[cfg(windows)]
+    let r = std::process::Command::new("explorer").arg(p).spawn();
+    #[cfg(target_os = "macos")]
+    let r = std::process::Command::new("open").arg(p).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let r = std::process::Command::new("xdg-open").arg(p).spawn();
+    let _ = r;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn months() {
+        let d = NaiveDate::from_ymd_opt(2024, 1, 1).unwrap();
+        assert_eq!(add_months(d, -1), NaiveDate::from_ymd_opt(2023, 12, 1).unwrap());
+        assert_eq!(add_months(d, 13), NaiveDate::from_ymd_opt(2025, 2, 1).unwrap());
+    }
+
+    #[test]
+    fn parsing() {
+        assert!(parse_date("2024/2/29").is_some());
+        assert_eq!(parse_time("9:05"), NaiveTime::from_hms_opt(9, 5, 0));
+    }
+}

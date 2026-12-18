@@ -1,0 +1,5 @@
+target/
+*_export/
+*.OR3
+organizer-data.json*
+organizer-attachments/

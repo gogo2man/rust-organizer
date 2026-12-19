@@ -1523,9 +1523,9 @@ impl eframe::App for OrganizerApp {
             } else {
                 ctx.request_repaint();
             }
-        } else if self.tray.is_some() && !self.data.keep_in_taskbar && !crate::tray::is_hidden() && ctx.input(|i| i.viewport().minimized == Some(true)) {
-            crate::tray::hide_window();
         }
+        // The tray's watcher thread moves a minimized window into the tray.
+        crate::tray::MIN_TO_TRAY.store(!self.data.keep_in_taskbar, std::sync::atomic::Ordering::Relaxed);
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::G)) {
             self.goto = Some((String::new(), String::new()));
         }

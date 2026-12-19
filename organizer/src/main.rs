@@ -96,6 +96,10 @@ const ICON: &[u8] = include_bytes!("../assets/icon64.rgba");
 fn main() -> eframe::Result {
     import_from_args();
     let minimized = std::env::args().any(|a| a == "--minimized");
+    if !tray::single_instance(minimized) {
+        // Already running (maybe in the tray): that copy shows its window instead.
+        return Ok(());
+    }
     let mut viewport = egui::ViewportBuilder::default().with_title("個人管理").with_inner_size([1240.0, 800.0]).with_min_inner_size([900.0, 560.0])
         .with_icon(std::sync::Arc::new(egui::IconData { rgba: ICON.to_vec(), width: 64, height: 64 }));
     if let (true, Some(p)) = (minimized, tray::OFFSCREEN) {

@@ -25,6 +25,54 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     static WINDOW: AtomicIsize = AtomicIsize::new(0);
+    /// Minimize goes into the tray (setting「按最小化時縮到系統匣」).
+    pub static MIN_TO_TRAY: AtomicBool = AtomicBool::new(true);
+    const MUTEX_NAME: &str = "Local\\RustOrganizer.SingleInstance";
+    const SHOW_EVENT: &str = "Local\\RustOrganizer.Show";
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// true if this is the only running copy. Otherwise asks the running copy
+    /// to show its window (unless `quiet`) and returns false.
+    pub fn single_instance(quiet: bool) -> bool {
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+        use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW, SetEvent};
+        unsafe {
+            let m = CreateMutexW(std::ptr::null(), 0, wide(MUTEX_NAME).as_ptr());
+            if m.is_null() || GetLastError() != ERROR_ALREADY_EXISTS {
+                return true; // the mutex handle stays open until the process ends
+            }
+            if !quiet {
+                let ev = CreateEventW(std::ptr::null(), 0, 0, wide(SHOW_EVENT).as_ptr());
+                if !ev.is_null() {
+                    SetEvent(ev);
+                }
+            }
+            false
+        }
+    }
+
+    /// Background watcher: another copy asked us to show up, or the window was minimized.
+    fn watch(ctx: egui::Context) {
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        let ev = unsafe { CreateEventW(std::ptr::null(), 0, 0, wide(SHOW_EVENT).as_ptr()) } as isize;
+        std::thread::spawn(move || loop {
+            let signalled = ev != 0 && unsafe { WaitForSingleObject(ev as _, 250) } == 0;
+            if signalled {
+                show_window();
+                ctx.request_repaint();
+            } else if ev == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            if let Some(h) = hwnd() {
+                if MIN_TO_TRAY.load(Ordering::Relaxed) && !PARKED.load(Ordering::Relaxed) && unsafe { IsIconic(h) } != 0 {
+                    hide_window();
+                }
+            }
+        });
+    }
     static PARKED: AtomicBool = AtomicBool::new(false);
     static SAVED: Mutex<Option<WINDOWPLACEMENT>> = Mutex::new(None);
     const OFF: i32 = -32000;
@@ -99,6 +147,7 @@ mod imp {
         }
     }
 
+    #[allow(dead_code)]
     pub fn is_hidden() -> bool {
         PARKED.load(Ordering::Relaxed)
     }
@@ -123,6 +172,7 @@ mod imp {
             .build()
             .ok()?;
         WINDOW.store(w.hwnd.get(), Ordering::Relaxed);
+        watch(ctx.clone());
 
         let c = ctx.clone();
         MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |ev: MenuEvent| {
@@ -157,11 +207,16 @@ mod imp {
     use eframe::egui;
     pub struct Tray;
     pub const OFFSCREEN: Option<[f32; 2]> = None;
+    pub static MIN_TO_TRAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    pub fn single_instance(_: bool) -> bool {
+        true
+    }
     #[allow(dead_code)]
     pub fn show_window() {}
     pub fn hide_window() -> bool {
         false
     }
+    #[allow(dead_code)]
     pub fn is_hidden() -> bool {
         false
     }
@@ -171,7 +226,7 @@ mod imp {
 }
 
 #[allow(unused_imports)]
-pub use imp::{create, hide_window, is_hidden, show_window, Tray, OFFSCREEN};
+pub use imp::{create, hide_window, is_hidden, show_window, single_instance, Tray, MIN_TO_TRAY, OFFSCREEN};
 
 pub fn exit_requested() -> bool {
     EXIT.swap(false, Ordering::Relaxed)

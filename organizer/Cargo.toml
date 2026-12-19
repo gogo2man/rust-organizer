@@ -1,6 +1,6 @@
 [package]
 name = "organizer"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "A small personal organizer (calendar, to-do, contacts, notepad, anniversaries) that can import Lotus Organizer .OR3 files"
 license = "MIT"
@@ -21,3 +21,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 
 [build-dependencies]
 embed-resource = "3"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+windows-sys = { version = "0.59", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }

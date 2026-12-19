@@ -440,8 +440,11 @@ impl OrganizerApp {
             Some(s) => s.format("%H:%M ").to_string(),
             None => String::new(),
         };
-        let c = self.event_color(e).unwrap_or(if e.start.is_some() { BLUE_INK } else { INK });
-        RichText::new(format!("{time}{}", e.title)).color(c)
+        let c = self.event_color(e).unwrap_or(if e.important { RED_INK } else if e.start.is_some() { BLUE_INK } else { INK });
+        let star = if e.important { "★" } else { "" };
+        let bell = if e.remind.is_some() { "⏰" } else { "" };
+        let t = RichText::new(format!("{star}{time}{}{bell}", e.title)).color(c);
+        if e.important { t.strong() } else { t }
     }
 
     fn day_box(&mut self, ui: &mut Ui, r: Rect, d: NaiveDate) {
@@ -715,8 +718,8 @@ impl OrganizerApp {
                 if shown >= lines {
                     break;
                 }
-                let c = self.event_color(e).unwrap_or(if e.start.is_some() { BLUE_INK } else { INK });
-                let g = p.layout_no_wrap(e.title.clone(), FontId::proportional(11.0), c);
+                let c = self.event_color(e).unwrap_or(if e.important { RED_INK } else if e.start.is_some() { BLUE_INK } else { INK });
+                let g = p.layout_no_wrap(format!("{}{}", if e.important { "★" } else { "" }, e.title), FontId::proportional(11.0), c);
                 let clip = Rect::from_min_max(pos2(r.left() + 3.0, y), pos2(r.right() - 2.0, y + 14.0));
                 p.with_clip_rect(clip).galley(pos2(r.left() + 4.0, y), g, INK);
                 y += 14.0;
@@ -766,7 +769,7 @@ impl OrganizerApp {
             }
             for e in events.iter().filter(|e| e.start.is_none()) {
                 let c = s.event_color(e).unwrap_or(INK);
-                if ink_link(ui, RichText::new(format!("整天　{}", e.title)).color(c)).clicked() {
+                if ink_link(ui, RichText::new(format!("整天　{}{}", if e.important { "★" } else { "" }, e.title)).color(c)).clicked() {
                     open = Some(e.clone());
                 }
             }

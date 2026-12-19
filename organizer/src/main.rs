@@ -4,6 +4,9 @@
 mod app;
 mod book_export;
 mod ics;
+mod print;
+mod reminders;
+mod sys;
 mod lunar;
 mod model;
 
@@ -102,7 +105,10 @@ fn main() -> eframe::Result {
             let hand = install_hand_font(&cc.egui_ctx, cjk);
             cc.egui_ctx.set_theme(egui::Theme::Light);
             cc.egui_ctx.set_visuals_of(egui::Theme::Light, app::paper_visuals());
-            Ok(Box::new(app::OrganizerApp::new(hand)))
+            let minimized = std::env::args().any(|a| a == "--minimized");
+            let mut app = app::OrganizerApp::new(hand, minimized);
+            app.start_reminders(&cc.egui_ctx);
+            Ok(Box::new(app))
         }),
     )
 }

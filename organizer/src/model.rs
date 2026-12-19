@@ -20,6 +20,25 @@ pub struct Event {
     /// Set for events that come from a subscribed calendar (read-only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<u64>,
+    /// Marked as important (shown with a star, in red).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub important: bool,
+    /// Remind this many minutes before the start (all-day events: before 08:00).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remind: Option<i64>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+impl Event {
+    /// When the reminder for this event is due, if it has one.
+    pub fn remind_at(&self) -> Option<NaiveDateTime> {
+        let m = self.remind?;
+        let start = self.date.and_time(self.start.unwrap_or(NaiveTime::from_hms_opt(8, 0, 0).unwrap()));
+        Some(start - chrono::Duration::minutes(m))
+    }
 }
 
 /// A subscribed calendar feed, e.g. Google Calendar's "secret address in iCal format".
@@ -167,6 +186,11 @@ pub struct Data {
     pub anniversaries: Vec<Anniversary>,
     #[serde(default)]
     pub subscriptions: Vec<Subscription>,
+    /// Reminders due up to this moment have already been shown.
+    #[serde(default)]
+    pub reminders_checked: Option<NaiveDateTime>,
+    #[serde(default)]
+    pub autostart_minimized: bool,
 }
 
 impl Data {
@@ -276,7 +300,7 @@ pub fn import_or3(data: &mut Data, raw: &[u8], attachments_dir: &Path) -> Result
             continue;
         }
         let id = data.new_id();
-        data.events.push(Event { id, title, date, start, end_date, end: endt, notes, category, source: None });
+        data.events.push(Event { id, title, date, start, end_date, end: endt, notes, category, source: None, important: false, remind: None });
         rep.events += 1;
     }
 
@@ -386,7 +410,7 @@ fn occ_to_event(o: &crate::ics::Occurrence, id: u64, source: Option<u64>) -> Eve
     } else {
         (o.start.date(), Some(o.start.time()), o.end.date().max(o.start.date()), Some(o.end.time()))
     };
-    Event { id, title: o.title.clone(), date, start, end_date, end, notes: o.notes.clone(), category: String::new(), source }
+    Event { id, title: o.title.clone(), date, start, end_date, end, notes: o.notes.clone(), category: String::new(), source, important: false, remind: None }
 }
 
 /// Window of dates expanded from recurring feed events.
@@ -461,7 +485,7 @@ mod tests {
     fn events_on_spans() {
         let mut d = Data::default();
         let day = |n| NaiveDate::from_ymd_opt(2024, 1, n).unwrap();
-        d.events.push(Event { id: 1, title: "trip".into(), date: day(1), start: None, end_date: day(3), end: None, notes: String::new(), category: String::new(), source: None });
+        d.events.push(Event { id: 1, title: "trip".into(), date: day(1), start: None, end_date: day(3), end: None, notes: String::new(), category: String::new(), source: None, important: false, remind: None });
         assert_eq!(d.events_on(day(2)).len(), 1);
         assert_eq!(d.events_on(day(4)).len(), 0);
     }

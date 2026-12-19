@@ -7,7 +7,7 @@ Unicode true
 !define APPNAME "個人管理"
 !define APPID "RustOrganizer"
 !ifndef VERSION
-  !define VERSION "0.2.0"
+  !define VERSION "0.3.0"
 !endif
 !define BIN "..\target\x86_64-pc-windows-gnu\release"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPID}"
@@ -66,12 +66,17 @@ Section "!${APPNAME}（必要）" SecMain
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
 SectionEnd
 
+Section "開機時自動執行（縮到工作列，才能準時提醒）" SecAutostart
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APPID}" '"$INSTDIR\organizer.exe" --minimized'
+SectionEnd
+
 Section "桌面捷徑" SecDesktop
   CreateShortCut "$DESKTOP\${APPNAME}.lnk" "$INSTDIR\organizer.exe" "" "$INSTDIR\organizer.ico"
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecMain} "手帳程式 organizer.exe 與 .OR3 匯出工具 or3export.exe。"
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecAutostart} "登入 Windows 時自動啟動個人管理（縮到工作列），重要事項的提醒才會準時跳出。之後可在「檔案 → 設定」關閉。"
   !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "在桌面建立「${APPNAME}」捷徑。"
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
@@ -87,6 +92,7 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\${APPNAME}\解除安裝.lnk"
   RMDir "$SMPROGRAMS\${APPNAME}"
   Delete "$DESKTOP\${APPNAME}.lnk"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APPID}"
   DeleteRegKey HKCU "${UNINST_KEY}"
   DeleteRegKey HKCU "Software\${APPID}"
 SectionEnd

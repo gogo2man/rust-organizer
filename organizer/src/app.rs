@@ -50,7 +50,28 @@ struct EventForm {
     end: String,
     category: String,
     notes: String,
+    important: bool,
+    remind: Option<i64>,
     error: String,
+}
+
+/// Reminder choices: (minutes before, label).
+const REMIND_CHOICES: &[(Option<i64>, &str)] = &[
+    (None, "不提醒"),
+    (Some(0), "準時"),
+    (Some(5), "5 分鐘前"),
+    (Some(10), "10 分鐘前"),
+    (Some(15), "15 分鐘前"),
+    (Some(30), "30 分鐘前"),
+    (Some(60), "1 小時前"),
+    (Some(120), "2 小時前"),
+    (Some(1440), "1 天前"),
+    (Some(2880), "2 天前"),
+    (Some(10080), "1 週前"),
+];
+
+fn remind_label(m: Option<i64>) -> String {
+    REMIND_CHOICES.iter().find(|(v, _)| *v == m).map(|(_, l)| l.to_string()).unwrap_or_else(|| format!("{} 分鐘前", m.unwrap_or(0)))
 }
 
 impl EventForm {
@@ -65,6 +86,8 @@ impl EventForm {
             end: "10:00".into(),
             category: String::new(),
             notes: String::new(),
+            important: false,
+            remind: None,
             error: String::new(),
         }
     }
@@ -79,6 +102,8 @@ impl EventForm {
             end: e.end.map(|t| t.format("%H:%M").to_string()).unwrap_or_else(|| "10:00".into()),
             category: e.category.clone(),
             notes: e.notes.clone(),
+            important: e.important,
+            remind: e.remind,
             error: String::new(),
         }
     }
@@ -101,7 +126,7 @@ impl EventForm {
         if self.title.trim().is_empty() {
             return Err("請輸入標題".into());
         }
-        Ok(Event { id, title: self.title.trim().into(), date, start, end_date, end, notes: self.notes.clone(), category: self.category.trim().into(), source: None })
+        Ok(Event { id, title: self.title.trim().into(), date, start, end_date, end, notes: self.notes.clone(), category: self.category.trim().into(), source: None, important: self.important, remind: self.remind })
     }
 }
 
@@ -126,6 +151,13 @@ fn parse_time(s: &str) -> Option<NaiveTime> {
 fn parse_day_input(s: &str, end: bool) -> Result<NaiveDate, String> {
     let k = or3export::export::parse_day(s, end)?;
     NaiveDate::from_ymd_opt((k / 10000) as i32, k / 100 % 100, k % 100).ok_or_else(|| format!("看不懂的日期：{s}"))
+}
+
+pub struct PrintForm {
+    what: crate::print::What,
+    from: String,
+    to: String,
+    error: String,
 }
 
 pub struct PurgeForm {
@@ -177,6 +209,11 @@ pub struct OrganizerApp {
     range_export: Option<RangeExport>,
     goto: Option<(String, String)>,
     purge: Option<PurgeForm>,
+    print_form: Option<PrintForm>,
+    settings_open: bool,
+    autostart_on: bool,
+    start_minimized: bool,
+    reminders: crate::reminders::Shared,
     new_sub_name: String,
     new_sub_url: String,
     sync_tx: std::sync::mpsc::Sender<(u64, Result<Vec<crate::ics::Occurrence>, String>)>,
@@ -189,7 +226,7 @@ pub struct OrganizerApp {
 }
 
 impl OrganizerApp {
-    pub fn new(hand: egui::FontFamily) -> Self {
+    pub fn new(hand: egui::FontFamily, start_minimized: bool) -> Self {
         let store = Store::locate();
         let (data, status) = match store.load() {
             Ok(d) => (d, format!("資料檔：{}", store.file.display())),
@@ -203,6 +240,11 @@ impl OrganizerApp {
             range_export: None,
             goto: None,
             purge: None,
+            print_form: None,
+            settings_open: false,
+            autostart_on: crate::sys::autostart_command().is_some(),
+            start_minimized,
+            reminders: Default::default(),
             new_sub_name: String::new(),
             new_sub_url: String::new(),
             sync_tx,
@@ -239,7 +281,41 @@ impl OrganizerApp {
         }
     }
 
+    /// Hand the reminder clock the current list of reminders.
+    fn sync_reminders(&mut self) {
+        let items: Vec<crate::reminders::Due> = self
+            .data
+            .events
+            .iter()
+            .filter(|e| e.source.is_none())
+            .filter_map(|e| {
+                let at = e.remind_at()?;
+                let when = match e.start {
+                    Some(t) => format!("{} {}", e.date.format("%Y-%m-%d"), t.format("%H:%M")),
+                    None => format!("{}（整天）", e.date.format("%Y-%m-%d")),
+                };
+                let mut text = format!("{}{}\n{when}", if e.important { "★ " } else { "" }, e.title);
+                if !e.notes.trim().is_empty() {
+                    text.push_str(&format!("\n\n{}", e.notes.trim()));
+                }
+                Some(crate::reminders::Due { at, text })
+            })
+            .collect();
+        let mut st = self.reminders.lock().unwrap();
+        st.items = items;
+        if st.checked.is_none() {
+            st.checked = self.data.reminders_checked;
+        }
+        self.data.reminders_checked = st.checked;
+    }
+
+    pub fn start_reminders(&mut self, ctx: &egui::Context) {
+        self.sync_reminders();
+        crate::reminders::start(self.reminders.clone(), ctx.clone());
+    }
+
     fn save_now(&mut self) {
+        self.sync_reminders();
         match self.store.save(&self.data) {
             Ok(()) => {
                 self.dirty_since = None;
@@ -491,6 +567,153 @@ impl OrganizerApp {
             self.data.events.retain(|e| e.source != Some(id));
             self.sync_started.remove(&id);
             self.touch(ctx);
+        }
+    }
+
+    fn open_print(&mut self) {
+        let first = self.selected.with_day(1).unwrap();
+        let what = match (self.tab, self.cal_view) {
+            (Tab::Todo, _) => crate::print::What::Todos,
+            (Tab::Contacts, _) => crate::print::What::Contacts,
+            (Tab::Notepad, _) => crate::print::What::Note,
+            (_, planner::CalView::Week) => crate::print::What::Week,
+            _ => crate::print::What::Month,
+        };
+        self.print_form = Some(PrintForm {
+            what,
+            from: first.format("%Y-%m-%d").to_string(),
+            to: (add_months(first, 1) - Duration::days(1)).format("%Y-%m-%d").to_string(),
+            error: String::new(),
+        });
+    }
+
+    fn print_window(&mut self, ctx: &egui::Context) {
+        let Some(mut f) = self.print_form.take() else { return };
+        let mut open = true;
+        let mut go = false;
+        let mut cancel = false;
+        egui::Window::new("列印").anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).default_width(360.0).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            ui.label("要列印什麼？");
+            for (w, label) in crate::print::WHATS {
+                ui.radio_value(&mut f.what, *w, *label);
+            }
+            match f.what {
+                crate::print::What::Week | crate::print::What::Month => {
+                    ui.label(RichText::new(format!("以目前選取的日期 {} 為準。", self.selected.format("%Y-%m-%d"))).size(12.0).weak());
+                }
+                crate::print::What::List => {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut f.from).desired_width(100.0));
+                        ui.label("到");
+                        ui.add(egui::TextEdit::singleline(&mut f.to).desired_width(100.0));
+                    });
+                }
+                _ => {}
+            }
+            if !f.error.is_empty() {
+                ui.colored_label(Color32::RED, &f.error);
+            }
+            ui.label(RichText::new("會用瀏覽器開啟可列印的頁面並自動出現列印視窗，可選擇印表機或「另存為 PDF」。").size(12.0).weak());
+            ui.horizontal(|ui| {
+                if ui.button("🖨 預覽並列印").clicked() {
+                    go = true;
+                }
+                if ui.button("取消").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if go {
+            let range = (|| -> Result<(NaiveDate, NaiveDate), String> {
+                let a = parse_day_input(&f.from, false)?;
+                let b = parse_day_input(&f.to, true)?;
+                if a > b {
+                    return Err("開始日期晚於結束日期".into());
+                }
+                Ok((a, b))
+            })();
+            match (f.what, range) {
+                (crate::print::What::List, Err(e)) => f.error = e,
+                (what, r) => {
+                    let r = r.unwrap_or((self.selected, self.selected));
+                    let html = crate::print::render(&self.data, what, self.selected, r, self.selected_note);
+                    let path = std::env::temp_dir().join("organizer-print.html");
+                    match std::fs::write(&path, html) {
+                        Ok(()) => {
+                            open_path(&path);
+                            return;
+                        }
+                        Err(e) => f.error = format!("無法寫入 {}：{e}", path.display()),
+                    }
+                }
+            }
+        }
+        if open && !cancel {
+            self.print_form = Some(f);
+        }
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let mut open = true;
+        let mut change: Option<(bool, bool)> = None;
+        egui::Window::new("設定").anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            if !crate::sys::autostart_supported() {
+                ui.label("開機自動執行只支援 Windows。");
+                return;
+            }
+            let mut on = self.autostart_on;
+            let mut min = self.data.autostart_minimized;
+            let a = ui.checkbox(&mut on, "開機（登入 Windows）時自動執行個人管理").changed();
+            let b = ui.add_enabled(on, egui::Checkbox::new(&mut min, "自動執行時縮到工作列（不擋住桌面）")).changed();
+            if a || b {
+                change = Some((on, min));
+            }
+            ui.label(RichText::new("提醒要在個人管理開著時才會跳出，建議開啟開機自動執行。").size(12.0).weak());
+            if let Some(cmd) = crate::sys::autostart_command() {
+                ui.label(RichText::new(format!("目前設定：{cmd}")).size(11.0).weak());
+            }
+        });
+        if let Some((on, min)) = change {
+            self.data.autostart_minimized = min;
+            match crate::sys::set_autostart(on, min) {
+                Ok(()) => self.autostart_on = on,
+                Err(e) => self.message = Some(("無法設定".into(), e)),
+            }
+            self.touch(ctx);
+        }
+        if !open {
+            self.settings_open = false;
+        }
+    }
+
+    /// In-app reminder list (used where native pop-ups are unavailable).
+    fn alerts_window(&mut self, ctx: &egui::Context) {
+        let pending: Vec<crate::reminders::Due> = self.reminders.lock().unwrap().pending_ui.clone();
+        if pending.is_empty() {
+            return;
+        }
+        let mut done = false;
+        let mut snooze = false;
+        egui::Window::new("⏰ 提醒").anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).collapsible(false).resizable(false).show(ctx, |ui| {
+            for d in &pending {
+                ui.label(RichText::new(&d.text).size(16.0));
+                ui.separator();
+            }
+            ui.horizontal(|ui| {
+                done = ui.button("知道了").clicked();
+                snooze = ui.button("10 分鐘後再提醒").clicked();
+            });
+        });
+        if done || snooze {
+            let mut st = self.reminders.lock().unwrap();
+            let items = std::mem::take(&mut st.pending_ui);
+            if snooze {
+                let at = now() + Duration::minutes(10);
+                st.snoozed.extend(items.into_iter().map(|d| crate::reminders::Due { at, text: d.text }));
+            }
         }
     }
 
@@ -908,6 +1131,21 @@ impl OrganizerApp {
                         });
                         ui.end_row();
                     }
+                    ui.label("重要");
+                    ui.checkbox(&mut form.important, "★ 重要事項（以紅色星號標示）");
+                    ui.end_row();
+                    ui.label("提醒");
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("remind_combo").selected_text(remind_label(form.remind)).show_ui(ui, |ui| {
+                            for (v, l) in REMIND_CHOICES {
+                                ui.selectable_value(&mut form.remind, *v, *l);
+                            }
+                        });
+                        if form.all_day && form.remind.is_some() {
+                            ui.weak("（整天的行程以當天 08:00 為準）");
+                        }
+                    });
+                    ui.end_row();
                     ui.label("分類");
                     ui.add(egui::TextEdit::singleline(&mut form.category).desired_width(260.0));
                     ui.end_row();
@@ -1103,6 +1341,16 @@ impl eframe::App for OrganizerApp {
                         let file = self.range_export.take().and_then(|r| r.file);
                         self.range_export = Some(RangeExport { file, from: first.format("%Y-%m-%d").to_string(), to: last.format("%Y-%m-%d").to_string(), big5: true, from_book: true, include_subs: false });
                     }
+                    if ui.button("列印…    Ctrl+P").clicked() {
+                        ui.close();
+                        self.open_print();
+                    }
+                    if ui.button("設定（開機自動執行）…").clicked() {
+                        ui.close();
+                        self.settings_open = true;
+                        self.autostart_on = crate::sys::autostart_command().is_some();
+                    }
+                    ui.separator();
                     if ui.button("刪除一段時間的行事曆…").clicked() {
                         ui.close();
                         self.purge = Some(PurgeForm { from: String::new(), to: String::new(), confirm: false });
@@ -1175,6 +1423,16 @@ impl eframe::App for OrganizerApp {
         self.range_export_window(&ctx);
         self.goto_window(&ctx);
         self.purge_window(&ctx);
+        self.print_window(&ctx);
+        self.settings_window(&ctx);
+        self.alerts_window(&ctx);
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::P)) {
+            self.open_print();
+        }
+        if self.start_minimized {
+            self.start_minimized = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::G)) {
             self.goto = Some((String::new(), String::new()));
         }

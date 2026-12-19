@@ -26,6 +26,9 @@ pub struct Event {
     /// Remind this many minutes before the start (all-day events: before 08:00).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remind: Option<i64>,
+    /// iCalendar UID of an event that comes from a subscribed calendar.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub uid: String,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -33,6 +36,13 @@ fn is_false(b: &bool) -> bool {
 }
 
 impl Event {
+    /// Key under which a mark for a subscribed event is stored.
+    pub fn mark_key(&self) -> Option<String> {
+        let src = self.source?;
+        let uid = if self.uid.is_empty() { &self.title } else { &self.uid };
+        Some(format!("{src}|{uid}|{}", self.date))
+    }
+
     /// When the reminder for this event is due, if it has one.
     pub fn remind_at(&self) -> Option<NaiveDateTime> {
         let m = self.remind?;
@@ -54,6 +64,22 @@ pub struct Subscription {
     pub last_error: String,
     #[serde(default)]
     pub event_count: usize,
+    /// Default reminder for every timed/all-day event of this calendar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remind: Option<i64>,
+}
+
+/// Star / reminder the user set on one event of a subscribed calendar.
+/// Kept apart from the event because a feed refresh recreates the events.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Mark {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub important: bool,
+    /// true: use `remind` instead of the calendar's default.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub custom_remind: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remind: Option<i64>,
 }
 
 pub const SUB_COLORS: [[u8; 3]; 6] = [[0x1e, 0x8e, 0x3e], [0x8e, 0x24, 0xaa], [0x03, 0x9b, 0xe5], [0xe6, 0x7c, 0x00], [0xd5, 0x00, 0x00], [0x61, 0x61, 0x61]];
@@ -191,6 +217,12 @@ pub struct Data {
     pub reminders_checked: Option<NaiveDateTime>,
     #[serde(default)]
     pub autostart_minimized: bool,
+    /// Minimizing keeps a taskbar button instead of going into the tray.
+    #[serde(default)]
+    pub keep_in_taskbar: bool,
+    /// Marks on subscribed events, keyed by `Event::mark_key`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub sub_marks: std::collections::BTreeMap<String, Mark>,
 }
 
 impl Data {
@@ -300,7 +332,7 @@ pub fn import_or3(data: &mut Data, raw: &[u8], attachments_dir: &Path) -> Result
             continue;
         }
         let id = data.new_id();
-        data.events.push(Event { id, title, date, start, end_date, end: endt, notes, category, source: None, important: false, remind: None });
+        data.events.push(Event { id, title, date, start, end_date, end: endt, notes, category, source: None, important: false, remind: None, uid: String::new() });
         rep.events += 1;
     }
 
@@ -410,7 +442,7 @@ fn occ_to_event(o: &crate::ics::Occurrence, id: u64, source: Option<u64>) -> Eve
     } else {
         (o.start.date(), Some(o.start.time()), o.end.date().max(o.start.date()), Some(o.end.time()))
     };
-    Event { id, title: o.title.clone(), date, start, end_date, end, notes: o.notes.clone(), category: String::new(), source, important: false, remind: None }
+    Event { id, title: o.title.clone(), date, start, end_date, end, notes: o.notes.clone(), category: String::new(), source, important: false, remind: None, uid: o.uid.clone() }
 }
 
 /// Window of dates expanded from recurring feed events.
@@ -426,7 +458,19 @@ pub fn apply_feed(data: &mut Data, sub: u64, occ: &[crate::ics::Occurrence]) -> 
         let id = data.new_id();
         data.events.push(occ_to_event(o, id, Some(sub)));
     }
+    apply_marks(data);
     occ.len()
+}
+
+/// Copy the calendar defaults and the user's marks onto subscribed events.
+pub fn apply_marks(data: &mut Data) {
+    let defaults: std::collections::HashMap<u64, Option<i64>> = data.subscriptions.iter().map(|s| (s.id, s.remind)).collect();
+    for e in data.events.iter_mut() {
+        let Some(src) = e.source else { continue };
+        let mark = e.mark_key().and_then(|k| data.sub_marks.get(&k)).cloned().unwrap_or_default();
+        e.important = mark.important;
+        e.remind = if mark.custom_remind { mark.remind } else { defaults.get(&src).copied().flatten() };
+    }
 }
 
 /// Imports an .ics file as ordinary, editable events. Returns (added, skipped).
@@ -469,6 +513,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn feed_marks_survive_refresh() {
+        let at = |h| NaiveDate::from_ymd_opt(2026, 12, 20).unwrap().and_hms_opt(h, 0, 0).unwrap();
+        let occ = vec![
+            crate::ics::Occurrence { uid: "a@google".into(), title: "牙醫".into(), notes: String::new(), all_day: false, start: at(10), end: at(11) },
+            crate::ics::Occurrence { uid: "b@google".into(), title: "開會".into(), notes: String::new(), all_day: false, start: at(14), end: at(15) },
+        ];
+        let mut d = Data::default();
+        d.subscriptions.push(Subscription { id: 7, name: "g".into(), url: String::new(), color: [0; 3], last_sync: None, last_error: String::new(), event_count: 0, remind: Some(15) });
+        apply_feed(&mut d, 7, &occ);
+        let a = d.events.iter().find(|e| e.uid == "a@google").unwrap().clone();
+        assert_eq!(a.remind, Some(15));
+        assert_eq!(a.remind_at(), Some(at(10) - chrono::Duration::minutes(15)));
+        d.sub_marks.insert(a.mark_key().unwrap(), Mark { important: true, custom_remind: true, remind: Some(60) });
+        apply_feed(&mut d, 7, &occ); // refresh recreates the events
+        let a = d.events.iter().find(|e| e.uid == "a@google").unwrap();
+        let b = d.events.iter().find(|e| e.uid == "b@google").unwrap();
+        assert!(a.important && a.remind == Some(60));
+        assert!(!b.important && b.remind == Some(15));
+        let json = serde_json::to_string(&d).unwrap();
+        let back: Data = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.sub_marks.len(), 1);
+    }
+
+    #[test]
     fn anniversary_next() {
         let a = Anniversary { id: 1, title: "x".into(), month: 2, day: 29, year: Some(2000), yearly: true };
         let n = a.next_on_or_after(NaiveDate::from_ymd_opt(2023, 3, 1).unwrap()).unwrap();
@@ -485,7 +553,7 @@ mod tests {
     fn events_on_spans() {
         let mut d = Data::default();
         let day = |n| NaiveDate::from_ymd_opt(2024, 1, n).unwrap();
-        d.events.push(Event { id: 1, title: "trip".into(), date: day(1), start: None, end_date: day(3), end: None, notes: String::new(), category: String::new(), source: None, important: false, remind: None });
+        d.events.push(Event { id: 1, title: "trip".into(), date: day(1), start: None, end_date: day(3), end: None, notes: String::new(), category: String::new(), source: None, important: false, remind: None, uid: String::new() });
         assert_eq!(d.events_on(day(2)).len(), 1);
         assert_eq!(d.events_on(day(4)).len(), 0);
     }

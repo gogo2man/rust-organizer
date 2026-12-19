@@ -7,6 +7,7 @@ mod ics;
 mod print;
 mod reminders;
 mod sys;
+mod tray;
 mod lunar;
 mod model;
 
@@ -90,13 +91,18 @@ fn import_from_args() {
     }
 }
 
+const ICON: &[u8] = include_bytes!("../assets/icon64.rgba");
+
 fn main() -> eframe::Result {
     import_from_args();
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("個人管理").with_inner_size([1240.0, 800.0]).with_min_inner_size([900.0, 560.0])
-            .with_icon(std::sync::Arc::new(egui::IconData { rgba: include_bytes!("../assets/icon64.rgba").to_vec(), width: 64, height: 64 })),
-        ..Default::default()
-    };
+    let minimized = std::env::args().any(|a| a == "--minimized");
+    let mut viewport = egui::ViewportBuilder::default().with_title("個人管理").with_inner_size([1240.0, 800.0]).with_min_inner_size([900.0, 560.0])
+        .with_icon(std::sync::Arc::new(egui::IconData { rgba: ICON.to_vec(), width: 64, height: 64 }));
+    if let (true, Some(p)) = (minimized, tray::OFFSCREEN) {
+        // Start out of sight; the app moves itself into the tray on the first frames.
+        viewport = viewport.with_position(p);
+    }
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native(
         "個人管理",
         options,
@@ -105,8 +111,8 @@ fn main() -> eframe::Result {
             let hand = install_hand_font(&cc.egui_ctx, cjk);
             cc.egui_ctx.set_theme(egui::Theme::Light);
             cc.egui_ctx.set_visuals_of(egui::Theme::Light, app::paper_visuals());
-            let minimized = std::env::args().any(|a| a == "--minimized");
-            let mut app = app::OrganizerApp::new(hand, minimized);
+            let tray = tray::create(cc, &cc.egui_ctx, ICON, 64);
+            let mut app = app::OrganizerApp::new(hand, minimized, tray);
             app.start_reminders(&cc.egui_ctx);
             Ok(Box::new(app))
         }),

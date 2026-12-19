@@ -126,7 +126,7 @@ impl EventForm {
         if self.title.trim().is_empty() {
             return Err("請輸入標題".into());
         }
-        Ok(Event { id, title: self.title.trim().into(), date, start, end_date, end, notes: self.notes.clone(), category: self.category.trim().into(), source: None, important: self.important, remind: self.remind })
+        Ok(Event { id, title: self.title.trim().into(), date, start, end_date, end, notes: self.notes.clone(), category: self.category.trim().into(), source: None, important: self.important, remind: self.remind, uid: String::new() })
     }
 }
 
@@ -213,6 +213,8 @@ pub struct OrganizerApp {
     settings_open: bool,
     autostart_on: bool,
     start_minimized: bool,
+    tray: Option<crate::tray::Tray>,
+    frames: u32,
     reminders: crate::reminders::Shared,
     new_sub_name: String,
     new_sub_url: String,
@@ -226,12 +228,13 @@ pub struct OrganizerApp {
 }
 
 impl OrganizerApp {
-    pub fn new(hand: egui::FontFamily, start_minimized: bool) -> Self {
+    pub fn new(hand: egui::FontFamily, start_minimized: bool, tray: Option<crate::tray::Tray>) -> Self {
         let store = Store::locate();
-        let (data, status) = match store.load() {
+        let (mut data, status) = match store.load() {
             Ok(d) => (d, format!("資料檔：{}", store.file.display())),
             Err(e) => (Data::default(), e),
         };
+        crate::model::apply_marks(&mut data);
         let t = today();
         let (sync_tx, sync_rx) = std::sync::mpsc::channel();
         OrganizerApp {
@@ -244,6 +247,8 @@ impl OrganizerApp {
             settings_open: false,
             autostart_on: crate::sys::autostart_command().is_some(),
             start_minimized,
+            tray,
+            frames: 0,
             reminders: Default::default(),
             new_sub_name: String::new(),
             new_sub_url: String::new(),
@@ -287,7 +292,6 @@ impl OrganizerApp {
             .data
             .events
             .iter()
-            .filter(|e| e.source.is_none())
             .filter_map(|e| {
                 let at = e.remind_at()?;
                 let when = match e.start {
@@ -450,7 +454,10 @@ impl OrganizerApp {
 
     fn view_event_window(&mut self, ctx: &egui::Context) {
         let Some(e) = self.view_event.clone() else { return };
-        let src = e.source.and_then(|id| self.data.subscriptions.iter().find(|s| s.id == id)).map(|s| s.name.clone()).unwrap_or_default();
+        let sub = e.source.and_then(|id| self.data.subscriptions.iter().find(|s| s.id == id));
+        let src = sub.map(|s| s.name.clone()).unwrap_or_default();
+        let sub_default = sub.and_then(|s| s.remind);
+        let mut changed: Option<crate::model::Mark> = None;
         let mut open = true;
         let mut close = false;
         egui::Window::new("行程").open(&mut open).collapsible(false).resizable(true).default_width(360.0).show(ctx, |ui| {
@@ -470,11 +477,49 @@ impl OrganizerApp {
                 });
             }
             ui.separator();
-            ui.weak(format!("來自訂閱的日曆「{src}」，請到原本的日曆修改。"));
+            let key = e.mark_key().unwrap_or_default();
+            let mut mark = self.data.sub_marks.get(&key).cloned().unwrap_or_default();
+            let before = mark.clone();
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut mark.important, RichText::new("★ 重要").color(Color32::from_rgb(190, 30, 30)));
+                ui.add_space(12.0);
+                ui.label("⏰ 提醒");
+                let cur = if mark.custom_remind { remind_label(mark.remind) } else { format!("跟日曆預設（{}）", remind_label(sub_default)) };
+                egui::ComboBox::from_id_salt("sub_ev_remind").selected_text(cur).width(170.0).show_ui(ui, |ui| {
+                    if ui.selectable_label(!mark.custom_remind, format!("跟日曆預設（{}）", remind_label(sub_default))).clicked() {
+                        mark.custom_remind = false;
+                        mark.remind = None;
+                    }
+                    for (v, l) in REMIND_CHOICES {
+                        if ui.selectable_label(mark.custom_remind && mark.remind == *v, *l).clicked() {
+                            mark.custom_remind = true;
+                            mark.remind = *v;
+                        }
+                    }
+                });
+            });
+            if mark != before {
+                changed = Some(mark);
+            }
+            ui.weak(format!("來自訂閱的日曆「{src}」。內容請到 Google 日曆修改；星號和提醒只存在這台電腦。"));
             if ui.button("關閉").clicked() {
                 close = true;
             }
         });
+        if let Some(mark) = changed {
+            if let Some(key) = e.mark_key() {
+                if mark == crate::model::Mark::default() {
+                    self.data.sub_marks.remove(&key);
+                } else {
+                    self.data.sub_marks.insert(key, mark);
+                }
+                crate::model::apply_marks(&mut self.data);
+                if let Some(ev) = self.data.events.iter().find(|x| x.id == e.id) {
+                    self.view_event = Some(ev.clone());
+                }
+                self.touch(ctx);
+            }
+        }
         if !open || close {
             self.view_event = None;
         }
@@ -488,8 +533,10 @@ impl OrganizerApp {
         let mut remove: Option<u64> = None;
         let mut refresh: Option<u64> = None;
         let mut add = false;
+        let mut remind_changed = false;
         egui::Window::new("Google 日曆訂閱").open(&mut open).collapsible(false).resizable(true).default_width(520.0).show(ctx, |ui| {
             ui.label("把 Google 日曆的行程顯示在手帳上（唯讀，開著程式時每 30 分鐘自動更新）。");
+            ui.label("「⏰」可以替整個日曆設預設提醒；點開個別行程可以另外加星號或改提醒時間。");
             egui::CollapsingHeader::new("怎麼取得網址？").default_open(self.data.subscriptions.is_empty()).show(ui, |ui| {
                 ui.label("1. 在電腦瀏覽器開啟 Google 日曆，點右上角齒輪 →「設定」。");
                 ui.label("2. 左邊「我的日曆的設定」點選要顯示的日曆。");
@@ -501,8 +548,8 @@ impl OrganizerApp {
             if self.data.subscriptions.is_empty() {
                 ui.weak("還沒有訂閱任何日曆。");
             }
-            egui::Grid::new("subs").num_columns(4).spacing([10.0, 6.0]).show(ui, |ui| {
-                for s in &self.data.subscriptions {
+            egui::Grid::new("subs").num_columns(5).spacing([10.0, 6.0]).show(ui, |ui| {
+                for s in self.data.subscriptions.iter_mut() {
                     let c = Color32::from_rgb(s.color[0], s.color[1], s.color[2]);
                     ui.label(RichText::new("■").color(c));
                     ui.label(RichText::new(&s.name).strong());
@@ -516,6 +563,16 @@ impl OrganizerApp {
                         RichText::new("尚未更新").weak()
                     };
                     ui.label(st);
+                    let mut r = s.remind;
+                    egui::ComboBox::from_id_salt(("sub_remind", s.id)).selected_text(format!("⏰ {}", remind_label(r))).width(110.0).show_ui(ui, |ui| {
+                        for (v, l) in REMIND_CHOICES {
+                            ui.selectable_value(&mut r, *v, *l);
+                        }
+                    }).response.on_hover_text("這個日曆所有行程預設的提醒時間；個別行程可以點開另外設定。");
+                    if r != s.remind {
+                        s.remind = r;
+                        remind_changed = true;
+                    }
                     ui.horizontal(|ui| {
                         if ui.small_button("立即更新").clicked() {
                             refresh = Some(s.id);
@@ -544,6 +601,10 @@ impl OrganizerApp {
         if !open {
             self.subs_open = false;
         }
+        if remind_changed {
+            crate::model::apply_marks(&mut self.data);
+            self.touch(ctx);
+        }
         if add {
             let url = crate::ics::normalize_url(&self.new_sub_url);
             if !(url.starts_with("https://") || url.starts_with("http://")) {
@@ -552,7 +613,7 @@ impl OrganizerApp {
                 let id = self.data.new_id();
                 let color = SUB_COLORS[self.data.subscriptions.len() % SUB_COLORS.len()];
                 let name = if self.new_sub_name.trim().is_empty() { "Google 日曆".to_string() } else { self.new_sub_name.trim().to_string() };
-                self.data.subscriptions.push(Subscription { id, name, url, color, last_sync: None, last_error: String::new(), event_count: 0 });
+                self.data.subscriptions.push(Subscription { id, name, url, color, last_sync: None, last_error: String::new(), event_count: 0, remind: None });
                 self.new_sub_name.clear();
                 self.new_sub_url.clear();
                 self.touch(ctx);
@@ -659,6 +720,7 @@ impl OrganizerApp {
         }
         let mut open = true;
         let mut change: Option<(bool, bool)> = None;
+        let mut tray_changed = false;
         egui::Window::new("設定").anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
             if !crate::sys::autostart_supported() {
                 ui.label("開機自動執行只支援 Windows。");
@@ -667,10 +729,17 @@ impl OrganizerApp {
             let mut on = self.autostart_on;
             let mut min = self.data.autostart_minimized;
             let a = ui.checkbox(&mut on, "開機（登入 Windows）時自動執行個人管理").changed();
-            let b = ui.add_enabled(on, egui::Checkbox::new(&mut min, "自動執行時縮到工作列（不擋住桌面）")).changed();
+            let b = ui.add_enabled(on, egui::Checkbox::new(&mut min, "自動執行時縮到系統匣（右下角時鐘旁的小圖示）")).changed();
             if a || b {
                 change = Some((on, min));
             }
+            ui.separator();
+            let mut tray = !self.data.keep_in_taskbar;
+            if ui.checkbox(&mut tray, "按「最小化」時縮到系統匣，不佔工作列").changed() {
+                self.data.keep_in_taskbar = !tray;
+                tray_changed = true;
+            }
+            ui.label(RichText::new("在系統匣圖示上按一下可以叫出視窗；按右鍵可以選「結束」。縮在系統匣時提醒照樣會跳出。").size(12.0).weak());
             ui.label(RichText::new("提醒要在個人管理開著時才會跳出，建議開啟開機自動執行。").size(12.0).weak());
             if let Some(cmd) = crate::sys::autostart_command() {
                 ui.label(RichText::new(format!("目前設定：{cmd}")).size(11.0).weak());
@@ -682,6 +751,9 @@ impl OrganizerApp {
                 Ok(()) => self.autostart_on = on,
                 Err(e) => self.message = Some(("無法設定".into(), e)),
             }
+            self.touch(ctx);
+        }
+        if tray_changed {
             self.touch(ctx);
         }
         if !open {
@@ -1315,6 +1387,13 @@ impl OrganizerApp {
 }
 
 impl eframe::App for OrganizerApp {
+    fn on_exit(&mut self) {
+        // e.g. 「結束」 from the tray right after an edit: don't lose it.
+        if self.dirty_since.is_some() {
+            self.save_now();
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
@@ -1345,7 +1424,7 @@ impl eframe::App for OrganizerApp {
                         ui.close();
                         self.open_print();
                     }
-                    if ui.button("設定（開機自動執行）…").clicked() {
+                    if ui.button("設定（開機自動執行、系統匣）…").clicked() {
                         ui.close();
                         self.settings_open = true;
                         self.autostart_on = crate::sys::autostart_command().is_some();
@@ -1429,9 +1508,23 @@ impl eframe::App for OrganizerApp {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::P)) {
             self.open_print();
         }
+        self.frames = self.frames.saturating_add(1);
+        if crate::tray::exit_requested() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         if self.start_minimized {
-            self.start_minimized = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            if self.tray.is_none() {
+                self.start_minimized = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            } else if self.frames >= 3 {
+                // eframe shows the window after the first painted frame; park it after that.
+                self.start_minimized = false;
+                crate::tray::hide_window();
+            } else {
+                ctx.request_repaint();
+            }
+        } else if self.tray.is_some() && !self.data.keep_in_taskbar && !crate::tray::is_hidden() && ctx.input(|i| i.viewport().minimized == Some(true)) {
+            crate::tray::hide_window();
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::G)) {
             self.goto = Some((String::new(), String::new()));

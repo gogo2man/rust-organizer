@@ -7,7 +7,7 @@ Unicode true
 !define APPNAME "個人管理"
 !define APPID "RustOrganizer"
 !ifndef VERSION
-  !define VERSION "0.4.1"
+  !define VERSION "0.5.0"
 !endif
 !define BIN "..\target\x86_64-pc-windows-gnu\release"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPID}"

@@ -211,6 +211,7 @@ pub struct OrganizerApp {
     purge: Option<PurgeForm>,
     print_form: Option<PrintForm>,
     settings_open: bool,
+    text_open: bool,
     autostart_on: bool,
     start_minimized: bool,
     tray: Option<crate::tray::Tray>,
@@ -245,6 +246,7 @@ impl OrganizerApp {
             purge: None,
             print_form: None,
             settings_open: false,
+            text_open: false,
             autostart_on: crate::sys::autostart_command().is_some(),
             start_minimized,
             tray,
@@ -536,7 +538,7 @@ impl OrganizerApp {
         let mut remind_changed = false;
         egui::Window::new("Google 日曆訂閱").open(&mut open).collapsible(false).resizable(true).default_width(520.0).show(ctx, |ui| {
             ui.label("把 Google 日曆的行程顯示在手帳上（唯讀，開著程式時每 30 分鐘自動更新）。");
-            ui.label("「⏰」可以替整個日曆設預設提醒；點開個別行程可以另外加星號或改提醒時間。");
+            ui.label("按左邊的色塊可以換這個日曆的顏色；「⏰」可以替整個日曆設預設提醒；點開個別行程可以另外加星號或改提醒時間。");
             egui::CollapsingHeader::new("怎麼取得網址？").default_open(self.data.subscriptions.is_empty()).show(ui, |ui| {
                 ui.label("1. 在電腦瀏覽器開啟 Google 日曆，點右上角齒輪 →「設定」。");
                 ui.label("2. 左邊「我的日曆的設定」點選要顯示的日曆。");
@@ -550,8 +552,11 @@ impl OrganizerApp {
             }
             egui::Grid::new("subs").num_columns(5).spacing([10.0, 6.0]).show(ui, |ui| {
                 for s in self.data.subscriptions.iter_mut() {
-                    let c = Color32::from_rgb(s.color[0], s.color[1], s.color[2]);
-                    ui.label(RichText::new("■").color(c));
+                    let before = s.color;
+                    ui.color_edit_button_srgb(&mut s.color).on_hover_text("按一下選這個日曆的行程顏色");
+                    if s.color != before {
+                        remind_changed = true;
+                    }
                     ui.label(RichText::new(&s.name).strong());
                     let st = if self.syncing.contains(&s.id) {
                         RichText::new("更新中…")
@@ -758,6 +763,65 @@ impl OrganizerApp {
         }
         if !open {
             self.settings_open = false;
+        }
+    }
+
+    /// 檢視 → 文字大小與顏色: one size and colour per section.
+    fn text_window(&mut self, ctx: &egui::Context) {
+        if !self.text_open {
+            return;
+        }
+        let mut open = true;
+        let before = self.data.text;
+        egui::Window::new("文字大小與顏色").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            ui.label("每個分頁可以各自設定內容文字的大小和顏色。");
+            ui.add_space(4.0);
+            let t = &mut self.data.text;
+            egui::Grid::new("textstyles").num_columns(5).spacing([12.0, 8.0]).show(ui, |ui| {
+                ui.weak("分頁");
+                ui.weak("大小");
+                ui.weak("顏色");
+                ui.weak("預覽");
+                ui.label("");
+                ui.end_row();
+                for (name, st, sample) in [
+                    ("日曆", &mut t.calendar, "09:30 和客戶開會"),
+                    ("待辦事項", &mut t.todo, "寄出報價單"),
+                    ("通訊錄", &mut t.contacts, "王小明"),
+                    ("記事本", &mut t.notes, "今天的筆記"),
+                    ("紀念日", &mut t.anniv, "12日　結婚紀念日"),
+                ] {
+                    ui.label(RichText::new(name).strong());
+                    let mut pct = (st.k() * 100.0).round();
+                    if ui.add(egui::Slider::new(&mut pct, 70.0..=250.0).step_by(10.0).suffix("%")).changed() {
+                        st.scale = if (pct - 100.0).abs() < 1.0 { None } else { Some(pct / 100.0) };
+                    }
+                    ui.horizontal(|ui| {
+                        let mut custom = st.color.is_some();
+                        if ui.checkbox(&mut custom, "自訂").changed() {
+                            st.color = if custom { Some([0x1f, 0x2a, 0x44]) } else { None };
+                        }
+                        if let Some(c) = st.color.as_mut() {
+                            ui.color_edit_button_srgb(c);
+                        }
+                    });
+                    let base = if name == "記事本" { 15.0 } else { planner::BODY };
+                    let col = st.color.map(|[r, g, b]| Color32::from_rgb(r, g, b)).unwrap_or(if name == "日曆" { planner::BLUE_INK } else { planner::INK });
+                    ui.label(RichText::new(sample).size(base * st.k()).color(col));
+                    if ui.small_button("恢復預設").clicked() {
+                        *st = Default::default();
+                    }
+                    ui.end_row();
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(RichText::new("日曆裡重要事項仍是紅色，Google 日曆的行程用該日曆的顏色（在「Google 日曆訂閱」裡換）。").size(12.0).weak());
+        });
+        if self.data.text != before {
+            self.touch(ctx);
+        }
+        if !open {
+            self.text_open = false;
         }
     }
 
@@ -1468,6 +1532,10 @@ impl eframe::App for OrganizerApp {
                         }
                     }
                     ui.separator();
+                    if ui.button("文字大小與顏色…").clicked() {
+                        ui.close();
+                        self.text_open = true;
+                    }
                     if ui.button("跳到日期…    Ctrl+G").clicked() {
                         ui.close();
                         self.goto = Some((String::new(), String::new()));
@@ -1504,6 +1572,7 @@ impl eframe::App for OrganizerApp {
         self.purge_window(&ctx);
         self.print_window(&ctx);
         self.settings_window(&ctx);
+        self.text_window(&ctx);
         self.alerts_window(&ctx);
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::P)) {
             self.open_print();

@@ -69,6 +69,36 @@ pub struct Subscription {
     pub remind: Option<i64>,
 }
 
+/// Text size and colour chosen for one section of the planner.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+pub struct TextStyle {
+    /// Size relative to the standard look (1.0 = 100%).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
+}
+
+impl TextStyle {
+    pub fn k(&self) -> f32 {
+        self.scale.unwrap_or(1.0).clamp(0.6, 3.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+pub struct TextStyles {
+    #[serde(default)]
+    pub calendar: TextStyle,
+    #[serde(default)]
+    pub todo: TextStyle,
+    #[serde(default)]
+    pub contacts: TextStyle,
+    #[serde(default)]
+    pub notes: TextStyle,
+    #[serde(default)]
+    pub anniv: TextStyle,
+}
+
 /// Star / reminder the user set on one event of a subscribed calendar.
 /// Kept apart from the event because a feed refresh recreates the events.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -220,6 +250,9 @@ pub struct Data {
     /// Minimizing keeps a taskbar button instead of going into the tray.
     #[serde(default)]
     pub keep_in_taskbar: bool,
+    /// Text size / colour per section (檢視 → 文字大小與顏色).
+    #[serde(default)]
+    pub text: TextStyles,
     /// Marks on subscribed events, keyed by `Event::mark_key`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub sub_marks: std::collections::BTreeMap<String, Mark>,

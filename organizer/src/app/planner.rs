@@ -10,8 +10,8 @@ const COVER: Color32 = Color32::from_rgb(0x6b, 0x34, 0x2c);
 const COVER_EDGE: Color32 = Color32::from_rgb(0x4e, 0x24, 0x1e);
 const PAPER: Color32 = Color32::from_rgb(0xfb, 0xf6, 0xe9);
 const PAPER_EDGE: Color32 = Color32::from_rgb(0xe6, 0xdc, 0xc4);
-const INK: Color32 = Color32::from_rgb(0x2b, 0x2b, 0x3a);
-const BLUE_INK: Color32 = Color32::from_rgb(0x26, 0x4a, 0x8c);
+pub(crate) const INK: Color32 = Color32::from_rgb(0x2b, 0x2b, 0x3a);
+pub(crate) const BLUE_INK: Color32 = Color32::from_rgb(0x26, 0x4a, 0x8c);
 const RED_INK: Color32 = Color32::from_rgb(0xb2, 0x2e, 0x2e);
 const RULE: Color32 = Color32::from_rgb(0xc9, 0xd9, 0xea);
 const MARGIN: Color32 = Color32::from_rgb(0xe8, 0xa6, 0xa6);
@@ -61,6 +61,22 @@ fn ink(s: impl Into<String>) -> RichText {
 }
 
 /// A label that reacts to clicks like a link but keeps the ink colour.
+/// egui's normal body text size; `TextStyle::k` scales from it.
+pub(crate) const BODY: f32 = 12.5;
+
+/// Apply a section's text style to a piece of ink (size relative to `base`).
+fn styled(t: RichText, st: &crate::model::TextStyle, base: f32) -> RichText {
+    let t = if st.scale.is_some() { t.size(base * st.k()) } else { t };
+    match st.color {
+        Some([r, g, b]) => t.color(Color32::from_rgb(r, g, b)),
+        None => t,
+    }
+}
+
+fn style_color(st: &crate::model::TextStyle, default: Color32) -> Color32 {
+    st.color.map(|[r, g, b]| Color32::from_rgb(r, g, b)).unwrap_or(default)
+}
+
 fn ink_link(ui: &mut Ui, text: RichText) -> egui::Response {
     let r = ui.add(egui::Label::new(text).sense(Sense::click()).truncate());
     if r.hovered() {
@@ -440,11 +456,21 @@ impl OrganizerApp {
             Some(s) => s.format("%H:%M ").to_string(),
             None => String::new(),
         };
-        let c = self.event_color(e).unwrap_or(if e.important { RED_INK } else if e.start.is_some() { BLUE_INK } else { INK });
+        let c = self.cal_color(e);
         let star = if e.important { "★" } else { "" };
         let bell = if e.remind.is_some() { "⏰" } else { "" };
-        let t = RichText::new(format!("{star}{time}{}{bell}", e.title)).color(c);
+        let t = RichText::new(format!("{star}{time}{}{bell}", e.title)).color(c).size(BODY * self.data.text.calendar.k());
         if e.important { t.strong() } else { t }
+    }
+
+    /// Colour of an event: its Google calendar's colour, red when important,
+    /// otherwise the colour chosen for 「日曆」 (or the default blue / black ink).
+    fn cal_color(&self, e: &Event) -> Color32 {
+        self.event_color(e).unwrap_or(if e.important {
+            RED_INK
+        } else {
+            style_color(&self.data.text.calendar, if e.start.is_some() { BLUE_INK } else { INK })
+        })
     }
 
     fn day_box(&mut self, ui: &mut Ui, r: Rect, d: NaiveDate) {
@@ -477,7 +503,7 @@ impl OrganizerApp {
         let mut more = false;
         let annivs: Vec<String> = self.data.anniversaries.iter().filter(|a| a.falls_on(d)).map(|a| a.title.clone()).collect();
         let events: Vec<Event> = self.data.events_on(d).into_iter().cloned().collect();
-        let max_lines = ((content.height()) / 20.0).floor().max(1.0) as usize;
+        let max_lines = ((content.height()) / (20.0 * self.data.text.calendar.k().max(1.0))).floor().max(1.0) as usize;
         ui.scope_builder(UiBuilder::new().max_rect(content).id_salt(("dayc", d)), |ui| {
             ui.set_clip_rect(content);
             ui.spacing_mut().item_spacing.y = 4.0;
@@ -630,7 +656,8 @@ impl OrganizerApp {
             return;
         }
         let content = Rect::from_min_max(pos2(r.left() + 4.0, nr.bottom() + 1.0), pos2(r.right() - 2.0, r.bottom() - 1.0));
-        let line_h = 16.0;
+        let k = self.data.text.calendar.k();
+        let line_h = 16.0 * k;
         let max_lines = (content.height() / line_h).floor().max(0.0) as usize;
         let annivs: Vec<String> = self.data.anniversaries.iter().filter(|a| a.falls_on(d)).map(|a| a.title.clone()).collect();
         let events: Vec<Event> = self.data.events_on(d).into_iter().cloned().collect();
@@ -651,7 +678,7 @@ impl OrganizerApp {
                 if !fits(used) {
                     break;
                 }
-                let resp = ui.add(egui::Label::new(self.event_line(e).size(11.5)).truncate().sense(Sense::click()));
+                let resp = ui.add(egui::Label::new(self.event_line(e).size(11.5 * k)).truncate().sense(Sense::click()));
                 if resp.clicked() {
                     *open = Some(e.clone());
                 }
@@ -706,23 +733,24 @@ impl OrganizerApp {
             }
             let evs = self.data.events_on(d);
             let annivs = self.data.anniversaries.iter().filter(|a| a.falls_on(d)).count();
-            let lines = ((ch - 24.0) / 14.0).floor().max(0.0) as usize;
+            let k = self.data.text.calendar.k();
+            let lines = ((ch - 24.0) / (14.0 * k)).floor().max(0.0) as usize;
             let mut y = r.top() + 22.0;
             let mut shown = 0;
             for _ in 0..annivs.min(lines) {
-                p.text(pos2(r.left() + 4.0, y), Align2::LEFT_TOP, "🎂", FontId::proportional(10.0), RED_INK);
-                y += 14.0;
+                p.text(pos2(r.left() + 4.0, y), Align2::LEFT_TOP, "🎂", FontId::proportional(10.0 * k), RED_INK);
+                y += 14.0 * k;
                 shown += 1;
             }
             for e in evs.iter() {
                 if shown >= lines {
                     break;
                 }
-                let c = self.event_color(e).unwrap_or(if e.important { RED_INK } else if e.start.is_some() { BLUE_INK } else { INK });
-                let g = p.layout_no_wrap(format!("{}{}", if e.important { "★" } else { "" }, e.title), FontId::proportional(11.0), c);
-                let clip = Rect::from_min_max(pos2(r.left() + 3.0, y), pos2(r.right() - 2.0, y + 14.0));
+                let c = self.cal_color(e);
+                let g = p.layout_no_wrap(format!("{}{}", if e.important { "★" } else { "" }, e.title), FontId::proportional(11.0 * k), c);
+                let clip = Rect::from_min_max(pos2(r.left() + 3.0, y), pos2(r.right() - 2.0, y + 14.0 * k));
                 p.with_clip_rect(clip).galley(pos2(r.left() + 4.0, y), g, INK);
-                y += 14.0;
+                y += 14.0 * k;
                 shown += 1;
             }
             if evs.len() + annivs > shown && lines > 0 {
@@ -768,8 +796,8 @@ impl OrganizerApp {
                 ui.label(RichText::new(format!("🎂 {}", a.title)).color(RED_INK));
             }
             for e in events.iter().filter(|e| e.start.is_none()) {
-                let c = s.event_color(e).unwrap_or(INK);
-                if ink_link(ui, RichText::new(format!("整天　{}{}", if e.important { "★" } else { "" }, e.title)).color(c)).clicked() {
+                let c = s.cal_color(e);
+                if ink_link(ui, RichText::new(format!("整天　{}{}", if e.important { "★" } else { "" }, e.title)).color(c).size(BODY * s.data.text.calendar.k())).clicked() {
                     open = Some(e.clone());
                 }
             }
@@ -814,6 +842,7 @@ impl OrganizerApp {
     // ------------------------------------------------------------ to do
 
     fn todo_pages(&mut self, ui: &mut Ui, lc: Rect, rc: Rect) {
+        let todo_style = self.data.text.todo;
         let ctx = ui.ctx().clone();
         let t = today();
         let mut changed = false;
@@ -858,7 +887,7 @@ impl OrganizerApp {
                                 _ => RichText::new("　"),
                             };
                             ui.label(mark);
-                            let mut title = ink(&x.title);
+                            let mut title = styled(ink(&x.title), &todo_style, BODY);
                             if editing {
                                 title = title.background_color(HIGHLIGHT);
                             }
@@ -936,7 +965,7 @@ impl OrganizerApp {
                             x.done = None;
                             changed = true;
                         }
-                        ui.label(RichText::new(&x.title).strikethrough().color(FAINT));
+                        ui.label(RichText::new(&x.title).strikethrough().color(FAINT).size(BODY * todo_style.k()));
                         if let Some(dd) = x.done {
                             ui.label(RichText::new(dd.format("%m/%d").to_string()).size(11.0).color(FAINT));
                         }
@@ -961,6 +990,8 @@ impl OrganizerApp {
     }
 
     fn contact_pages(&mut self, ui: &mut Ui, lc: Rect, rc: Rect) {
+        let card_k = self.data.text.contacts.k();
+        let card_color = style_color(&self.data.text.contacts, INK);
         let ctx = ui.ctx().clone();
         let mut changed = false;
         self.in_page(ui, lc, "con_l", |s, ui| {
@@ -989,7 +1020,7 @@ impl OrganizerApp {
                 }
                 for (id, name, phone) in list {
                     ui.horizontal(|ui| {
-                        let mut t = ink(name);
+                        let mut t = styled(ink(name), &s.data.text.contacts, BODY);
                         if s.selected_contact == Some(id) {
                             t = t.background_color(HIGHLIGHT);
                         }
@@ -1026,7 +1057,7 @@ impl OrganizerApp {
                     let mut row = |ui: &mut Ui, label: &str, v: &mut String, multi: bool| {
                         ui.label(RichText::new(label).color(FAINT).size(12.5));
                         let te = if multi { egui::TextEdit::multiline(v).desired_rows(2) } else { egui::TextEdit::singleline(v) };
-                        let r = ui.add(te.frame(egui::Frame::NONE).text_color(INK).desired_width(w));
+                        let r = ui.add(te.frame(egui::Frame::NONE).text_color(card_color).font(FontId::proportional(BODY * card_k)).desired_width(w));
                         ui.painter().line_segment([r.rect.left_bottom() + vec2(0.0, 2.0), r.rect.right_bottom() + vec2(0.0, 2.0)], Stroke::new(1.0, RULE));
                         changed |= r.changed();
                         ui.end_row();
@@ -1064,6 +1095,7 @@ impl OrganizerApp {
     // ------------------------------------------------------------ notepad
 
     fn note_pages(&mut self, ui: &mut Ui, lc: Rect, rc: Rect) {
+        let note_style = self.data.text.notes;
         let ctx = ui.ctx().clone();
         let mut changed = false;
         if self.selected_note.is_none() {
@@ -1093,7 +1125,7 @@ impl OrganizerApp {
                     }
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(format!("{:>2}", i + 1)).color(FAINT).monospace());
-                        let mut t = ink(&n.title);
+                        let mut t = styled(ink(&n.title), &s.data.text.notes, BODY);
                         if s.selected_note == Some(n.id) {
                             t = t.background_color(HIGHLIGHT);
                         }
@@ -1165,7 +1197,7 @@ impl OrganizerApp {
                 });
             }
             ui.add_space(4.0);
-            let font = FontId::proportional(15.0);
+            let font = FontId::proportional(15.0 * note_style.k());
             let row_h = ui.ctx().fonts_mut(|f| f.row_height(&font));
             egui::ScrollArea::vertical().id_salt(("note_body", n.id)).show(ui, |ui| {
                 let avail = ui.available_size();
@@ -1174,7 +1206,7 @@ impl OrganizerApp {
                     .frame(egui::Frame::NONE)
                     .margin(egui::Margin::ZERO)
                     .font(font.clone())
-                    .text_color(INK)
+                    .text_color(style_color(&note_style, INK))
                     .lock_focus(true)
                     .desired_width(avail.x)
                     .min_size(vec2(avail.x, avail.y.max(200.0)))
@@ -1272,7 +1304,7 @@ impl OrganizerApp {
                                 Some(n) => format!("{}日　{}（{} 週年）", a.day, a.title, n),
                                 None => format!("{}日　{}", a.day, a.title),
                             };
-                            if ink_link(ui, ink(txt)).clicked() {
+                            if ink_link(ui, styled(ink(txt), &s.data.text.anniv, BODY)).clicked() {
                                 edit = Some(a.clone());
                             }
                         }

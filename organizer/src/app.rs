@@ -52,6 +52,7 @@ struct EventForm {
     notes: String,
     important: bool,
     remind: Option<i64>,
+    color: Option<[u8; 3]>,
     error: String,
 }
 
@@ -69,6 +70,46 @@ const REMIND_CHOICES: &[(Option<i64>, &str)] = &[
     (Some(2880), "2 天前"),
     (Some(10080), "1 週前"),
 ];
+
+/// Quick colours offered next to the colour picker.
+const SWATCHES: [[u8; 3]; 8] = [
+    [0xc0, 0x1c, 0x1c],
+    [0xe0, 0x6c, 0x00],
+    [0xb8, 0x8a, 0x00],
+    [0x1e, 0x8e, 0x3e],
+    [0x03, 0x7b, 0xc5],
+    [0x26, 0x4a, 0x8c],
+    [0x8e, 0x24, 0xaa],
+    [0x6d, 0x4c, 0x41],
+];
+
+/// 「顏色」 row for one entry: default ink, a few quick colours, or any colour.
+/// Returns true when the choice changed.
+pub(crate) fn color_choice(ui: &mut egui::Ui, color: &mut Option<[u8; 3]>) -> bool {
+    let before = *color;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if ui.selectable_label(color.is_none(), "預設").clicked() {
+            *color = None;
+        }
+        for c in SWATCHES {
+            let col = Color32::from_rgb(c[0], c[1], c[2]);
+            let (r, resp) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
+            ui.painter().rect_filled(r.shrink(1.0), 3.0, col);
+            if *color == Some(c) {
+                ui.painter().rect_stroke(r, 3.0, egui::Stroke::new(2.0, Color32::BLACK), egui::StrokeKind::Outside);
+            }
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                *color = Some(c);
+            }
+        }
+        let mut c = color.unwrap_or([0x2b, 0x2b, 0x3a]);
+        if ui.color_edit_button_srgb(&mut c).on_hover_text("其他顏色").changed() {
+            *color = Some(c);
+        }
+    });
+    *color != before
+}
 
 fn remind_label(m: Option<i64>) -> String {
     REMIND_CHOICES.iter().find(|(v, _)| *v == m).map(|(_, l)| l.to_string()).unwrap_or_else(|| format!("{} 分鐘前", m.unwrap_or(0)))
@@ -88,6 +129,7 @@ impl EventForm {
             notes: String::new(),
             important: false,
             remind: None,
+            color: None,
             error: String::new(),
         }
     }
@@ -104,6 +146,7 @@ impl EventForm {
             notes: e.notes.clone(),
             important: e.important,
             remind: e.remind,
+            color: e.color,
             error: String::new(),
         }
     }
@@ -126,7 +169,7 @@ impl EventForm {
         if self.title.trim().is_empty() {
             return Err("請輸入標題".into());
         }
-        Ok(Event { id, title: self.title.trim().into(), date, start, end_date, end, notes: self.notes.clone(), category: self.category.trim().into(), source: None, important: self.important, remind: self.remind, uid: String::new() })
+        Ok(Event { id, title: self.title.trim().into(), date, start, end_date, end, notes: self.notes.clone(), category: self.category.trim().into(), source: None, important: self.important, remind: self.remind, uid: String::new(), color: self.color })
     }
 }
 
@@ -135,6 +178,7 @@ struct AnnivForm {
     title: String,
     date: String,
     yearly: bool,
+    color: Option<[u8; 3]>,
     error: String,
 }
 
@@ -212,6 +256,7 @@ pub struct OrganizerApp {
     print_form: Option<PrintForm>,
     settings_open: bool,
     text_open: bool,
+    clear_done_confirm: bool,
     autostart_on: bool,
     start_minimized: bool,
     tray: Option<crate::tray::Tray>,
@@ -247,6 +292,7 @@ impl OrganizerApp {
             print_form: None,
             settings_open: false,
             text_open: false,
+            clear_done_confirm: false,
             autostart_on: crate::sys::autostart_command().is_some(),
             start_minimized,
             tray,
@@ -500,10 +546,14 @@ impl OrganizerApp {
                     }
                 });
             });
+            ui.horizontal(|ui| {
+                ui.label("顏色");
+                color_choice(ui, &mut mark.color);
+            });
             if mark != before {
                 changed = Some(mark);
             }
-            ui.weak(format!("來自訂閱的日曆「{src}」。內容請到 Google 日曆修改；星號和提醒只存在這台電腦。"));
+            ui.weak(format!("來自訂閱的日曆「{src}」。內容請到 Google 日曆修改；星號、提醒和顏色只存在這台電腦。"));
             if ui.button("關閉").clicked() {
                 close = true;
             }
@@ -1282,6 +1332,9 @@ impl OrganizerApp {
                         }
                     });
                     ui.end_row();
+                    ui.label("顏色");
+                    color_choice(ui, &mut form.color);
+                    ui.end_row();
                     ui.label("分類");
                     ui.add(egui::TextEdit::singleline(&mut form.category).desired_width(260.0));
                     ui.end_row();
@@ -1351,6 +1404,9 @@ impl OrganizerApp {
                 ui.label("");
                 ui.checkbox(&mut f.yearly, "每年重複");
                 ui.end_row();
+                ui.label("顏色");
+                color_choice(ui, &mut f.color);
+                ui.end_row();
             });
             if !f.error.is_empty() {
                 ui.colored_label(Color32::RED, &f.error);
@@ -1373,7 +1429,7 @@ impl OrganizerApp {
         match action {
             "save" => match parse_date(&f.date) {
                 Some(d) if !f.title.trim().is_empty() => {
-                    let a = Anniversary { id: f.id.unwrap_or(0), title: f.title.trim().into(), month: d.month(), day: d.day(), year: Some(d.year()), yearly: f.yearly };
+                    let a = Anniversary { id: f.id.unwrap_or(0), title: f.title.trim().into(), month: d.month(), day: d.day(), year: Some(d.year()), yearly: f.yearly, color: f.color };
                     match f.id {
                         Some(id) => {
                             if let Some(x) = self.data.anniversaries.iter_mut().find(|x| x.id == id) {

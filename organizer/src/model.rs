@@ -29,6 +29,9 @@ pub struct Event {
     /// iCalendar UID of an event that comes from a subscribed calendar.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub uid: String,
+    /// Text colour chosen for this one entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -110,6 +113,8 @@ pub struct Mark {
     pub custom_remind: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remind: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
 }
 
 pub const SUB_COLORS: [[u8; 3]; 6] = [[0x1e, 0x8e, 0x3e], [0x8e, 0x24, 0xaa], [0x03, 0x9b, 0xe5], [0xe6, 0x7c, 0x00], [0xd5, 0x00, 0x00], [0x61, 0x61, 0x61]];
@@ -127,6 +132,9 @@ pub struct Todo {
     pub notes: String,
     #[serde(default)]
     pub category: String,
+    /// Text colour chosen for this one entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -147,6 +155,9 @@ pub struct Contact {
     pub home_address: String,
     pub notes: String,
     pub category: String,
+    /// Text colour chosen for this one entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
 }
 
 impl Contact {
@@ -181,6 +192,9 @@ pub struct Note {
     /// Paths relative to the attachments folder.
     #[serde(default)]
     pub attachments: Vec<String>,
+    /// Text colour chosen for this one entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -193,6 +207,9 @@ pub struct Anniversary {
     pub year: Option<i32>,
     #[serde(default = "yes")]
     pub yearly: bool,
+    /// Text colour chosen for this one entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
 }
 
 fn yes() -> bool {
@@ -365,7 +382,7 @@ pub fn import_or3(data: &mut Data, raw: &[u8], attachments_dir: &Path) -> Result
             continue;
         }
         let id = data.new_id();
-        data.events.push(Event { id, title, date, start, end_date, end: endt, notes, category, source: None, important: false, remind: None, uid: String::new() });
+        data.events.push(Event { id, title, date, start, end_date, end: endt, notes, category, source: None, important: false, remind: None, uid: String::new(), color: None });
         rep.events += 1;
     }
 
@@ -385,6 +402,7 @@ pub fn import_or3(data: &mut Data, raw: &[u8], attachments_dir: &Path) -> Result
             done: t.completed.as_ref().and_then(to_date),
             notes,
             category: t.categories.clone(),
+            color: None,
         });
         rep.todos += 1;
     }
@@ -416,6 +434,7 @@ pub fn import_or3(data: &mut Data, raw: &[u8], attachments_dir: &Path) -> Result
             home_email: g("Home-EMail"),
             home_address: join(&["Home-Address", "Home-City", "Home-State", "Home-Zip", "Home-Country"]),
             notes,
+            color: None,
             category: c.categories.clone(),
         };
         if data.contacts.iter().any(|x| Contact { id: 0, ..x.clone() } == contact) {
@@ -448,7 +467,7 @@ pub fn import_or3(data: &mut Data, raw: &[u8], attachments_dir: &Path) -> Result
                 files.push(format!("note-{id}/{}", a.name));
             }
         }
-        data.notes.push(Note { id, title, text: n.text.clone(), created, modified: created, attachments: files });
+        data.notes.push(Note { id, title, text: n.text.clone(), created, modified: created, attachments: files, color: None });
         rep.notes += 1;
     }
 
@@ -460,7 +479,7 @@ pub fn import_or3(data: &mut Data, raw: &[u8], attachments_dir: &Path) -> Result
             continue;
         }
         let id = data.new_id();
-        data.anniversaries.push(Anniversary { id, title, month: date.month(), day: date.day(), year: Some(date.year()), yearly: a.yearly });
+        data.anniversaries.push(Anniversary { id, title, month: date.month(), day: date.day(), year: Some(date.year()), yearly: a.yearly, color: None });
         rep.anniversaries += 1;
     }
     Ok(rep)
@@ -475,7 +494,7 @@ fn occ_to_event(o: &crate::ics::Occurrence, id: u64, source: Option<u64>) -> Eve
     } else {
         (o.start.date(), Some(o.start.time()), o.end.date().max(o.start.date()), Some(o.end.time()))
     };
-    Event { id, title: o.title.clone(), date, start, end_date, end, notes: o.notes.clone(), category: String::new(), source, important: false, remind: None, uid: o.uid.clone() }
+    Event { id, title: o.title.clone(), date, start, end_date, end, notes: o.notes.clone(), category: String::new(), source, important: false, remind: None, uid: o.uid.clone(), color: None }
 }
 
 /// Window of dates expanded from recurring feed events.
@@ -502,6 +521,7 @@ pub fn apply_marks(data: &mut Data) {
         let Some(src) = e.source else { continue };
         let mark = e.mark_key().and_then(|k| data.sub_marks.get(&k)).cloned().unwrap_or_default();
         e.important = mark.important;
+        e.color = mark.color;
         e.remind = if mark.custom_remind { mark.remind } else { defaults.get(&src).copied().flatten() };
     }
 }

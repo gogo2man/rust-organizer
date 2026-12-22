@@ -73,6 +73,14 @@ fn styled(t: RichText, st: &crate::model::TextStyle, base: f32) -> RichText {
     }
 }
 
+fn anniv_color(a: &crate::model::Anniversary) -> Color32 {
+    a.color.map(|[r, g, b]| Color32::from_rgb(r, g, b)).unwrap_or(RED_INK)
+}
+
+fn rgb(c: Option<[u8; 3]>) -> Option<Color32> {
+    c.map(|[r, g, b]| Color32::from_rgb(r, g, b))
+}
+
 fn style_color(st: &crate::model::TextStyle, default: Color32) -> Color32 {
     st.color.map(|[r, g, b]| Color32::from_rgb(r, g, b)).unwrap_or(default)
 }
@@ -466,6 +474,9 @@ impl OrganizerApp {
     /// Colour of an event: its Google calendar's colour, red when important,
     /// otherwise the colour chosen for 「日曆」 (or the default blue / black ink).
     fn cal_color(&self, e: &Event) -> Color32 {
+        if let Some([r, g, b]) = e.color {
+            return Color32::from_rgb(r, g, b);
+        }
         self.event_color(e).unwrap_or(if e.important {
             RED_INK
         } else {
@@ -501,15 +512,15 @@ impl OrganizerApp {
         let content = Rect::from_min_max(pos2(r.left() + 46.0, r.top() + 26.0), pos2(r.right() - 2.0, r.bottom() - 2.0));
         let mut open: Option<Event> = None;
         let mut more = false;
-        let annivs: Vec<String> = self.data.anniversaries.iter().filter(|a| a.falls_on(d)).map(|a| a.title.clone()).collect();
+        let annivs: Vec<(String, Color32)> = self.data.anniversaries.iter().filter(|a| a.falls_on(d)).map(|a| (a.title.clone(), anniv_color(a))).collect();
         let events: Vec<Event> = self.data.events_on(d).into_iter().cloned().collect();
         let max_lines = ((content.height()) / (20.0 * self.data.text.calendar.k().max(1.0))).floor().max(1.0) as usize;
         ui.scope_builder(UiBuilder::new().max_rect(content).id_salt(("dayc", d)), |ui| {
             ui.set_clip_rect(content);
             ui.spacing_mut().item_spacing.y = 4.0;
             let mut used = 0;
-            for a in &annivs {
-                ui.label(RichText::new(format!("🎂 {a}")).color(RED_INK));
+            for (a, ac) in &annivs {
+                ui.label(RichText::new(format!("🎂 {a}")).color(*ac));
                 used += 1;
             }
             let total = events.len();
@@ -599,7 +610,7 @@ impl OrganizerApp {
                 items.push((d, f.to_string(), RED_INK.gamma_multiply(0.85)));
             }
             for a in self.data.anniversaries.iter().filter(|a| a.falls_on(d)) {
-                items.push((d, format!("🎂 {}", a.title), RED_INK));
+                items.push((d, format!("🎂 {}", a.title), anniv_color(a)));
             }
             d += Duration::days(1);
         }
@@ -659,7 +670,7 @@ impl OrganizerApp {
         let k = self.data.text.calendar.k();
         let line_h = 16.0 * k;
         let max_lines = (content.height() / line_h).floor().max(0.0) as usize;
-        let annivs: Vec<String> = self.data.anniversaries.iter().filter(|a| a.falls_on(d)).map(|a| a.title.clone()).collect();
+        let annivs: Vec<(String, Color32)> = self.data.anniversaries.iter().filter(|a| a.falls_on(d)).map(|a| (a.title.clone(), anniv_color(a))).collect();
         let events: Vec<Event> = self.data.events_on(d).into_iter().cloned().collect();
         let total = annivs.len() + events.len();
         ui.scope_builder(UiBuilder::new().max_rect(content).id_salt(("fmc", d)), |ui| {
@@ -667,11 +678,11 @@ impl OrganizerApp {
             ui.spacing_mut().item_spacing.y = 1.0;
             let mut used = 0;
             let fits = |used: usize| used + 1 < max_lines || total <= max_lines;
-            for a in &annivs {
+            for (a, ac) in &annivs {
                 if !fits(used) {
                     break;
                 }
-                ui.add(egui::Label::new(RichText::new(format!("🎂 {a}")).color(RED_INK).size(11.5)).truncate());
+                ui.add(egui::Label::new(RichText::new(format!("🎂 {a}")).color(*ac).size(11.5)).truncate());
                 used += 1;
             }
             for e in &events {
@@ -793,7 +804,7 @@ impl OrganizerApp {
             ui.add_space(6.0);
             let events: Vec<Event> = s.data.events_on(d).into_iter().cloned().collect();
             for a in s.data.anniversaries.iter().filter(|a| a.falls_on(d)) {
-                ui.label(RichText::new(format!("🎂 {}", a.title)).color(RED_INK));
+                ui.label(RichText::new(format!("🎂 {}", a.title)).color(anniv_color(a)));
             }
             for e in events.iter().filter(|e| e.start.is_none()) {
                 let c = s.cal_color(e);
@@ -855,7 +866,7 @@ impl OrganizerApp {
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if (ui.button("加入").clicked() || enter) && !s.new_todo.trim().is_empty() {
                     let id = s.data.new_id();
-                    s.data.todos.push(Todo { id, title: s.new_todo.trim().into(), due: None, priority: 0, done: None, notes: String::new(), category: String::new() });
+                    s.data.todos.push(Todo { id, title: s.new_todo.trim().into(), due: None, priority: 0, done: None, notes: String::new(), category: String::new(), color: None });
                     s.new_todo.clear();
                     changed = true;
                     r.request_focus();
@@ -888,6 +899,9 @@ impl OrganizerApp {
                             };
                             ui.label(mark);
                             let mut title = styled(ink(&x.title), &todo_style, BODY);
+                            if let Some(c) = rgb(x.color) {
+                                title = title.color(c);
+                            }
                             if editing {
                                 title = title.background_color(HIGHLIGHT);
                             }
@@ -937,6 +951,9 @@ impl OrganizerApp {
                     ui.label(RichText::new("備註").color(FAINT));
                     changed |= ui.add(egui::TextEdit::multiline(&mut x.notes).desired_width(300.0).desired_rows(3)).changed();
                     ui.end_row();
+                    ui.label(RichText::new("顏色").color(FAINT));
+                    changed |= crate::app::color_choice(ui, &mut x.color);
+                    ui.end_row();
                 });
                 ui.horizontal(|ui| {
                     if ui.button("完成").clicked() {
@@ -956,19 +973,49 @@ impl OrganizerApp {
             let mut done: Vec<usize> = (0..s.data.todos.len()).filter(|&i| s.data.todos[i].done.is_some()).collect();
             done.sort_by_key(|&i| std::cmp::Reverse((s.data.todos[i].done, s.data.todos[i].id)));
             s.page_header(ui, "已完成", &format!("{} 項", done.len()));
+            if !done.is_empty() {
+                ui.horizontal(|ui| {
+                    if s.clear_done_confirm {
+                        ui.label(RichText::new(format!("確定要刪除全部 {} 項已完成的事項？", done.len())).color(RED_INK));
+                        if ui.button(RichText::new("刪除").color(RED_INK)).clicked() {
+                            s.data.todos.retain(|x| x.done.is_none());
+                            s.clear_done_confirm = false;
+                            changed = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            s.clear_done_confirm = false;
+                        }
+                    } else if ui.small_button("🗑 刪除全部已完成…").clicked() {
+                        s.clear_done_confirm = true;
+                    }
+                });
+                ui.add_space(4.0);
+            }
             egui::ScrollArea::vertical().id_salt("done_scroll").show(ui, |ui| {
                 for i in done {
-                    let x = &mut s.data.todos[i];
+                    let Some(x) = s.data.todos.get_mut(i) else { continue };
+                    if x.done.is_none() {
+                        continue;
+                    }
                     ui.horizontal(|ui| {
                         let mut d = true;
-                        if ui.checkbox(&mut d, "").changed() && !d {
+                        if ui.checkbox(&mut d, "").on_hover_text("取消勾選＝改回未完成").changed() && !d {
                             x.done = None;
                             changed = true;
                         }
-                        ui.label(RichText::new(&x.title).strikethrough().color(FAINT).size(BODY * todo_style.k()));
+                        let mut t = RichText::new(&x.title).strikethrough().color(FAINT).size(BODY * todo_style.k());
+                        if let Some(c) = rgb(x.color) {
+                            t = t.color(c.gamma_multiply(0.6));
+                        }
+                        ui.label(t);
                         if let Some(dd) = x.done {
                             ui.label(RichText::new(dd.format("%m/%d").to_string()).size(11.0).color(FAINT));
                         }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button(RichText::new("刪除").color(RED_INK)).on_hover_text("刪除這一項").clicked() {
+                                delete = Some((x.id, x.title.clone()));
+                            }
+                        });
                     });
                 }
             });
@@ -1008,19 +1055,22 @@ impl OrganizerApp {
             ui.add_space(4.0);
             let area = ui.available_rect_before_wrap();
             ruled(ui.painter(), area, area.top() + 24.0, 24.0);
-            let list: Vec<(u64, String, String)> = {
+            let list: Vec<(u64, String, String, Option<[u8; 3]>)> = {
                 let mut l: Vec<&Contact> = s.data.contacts.iter().filter(|c| c.matches(&s.contact_filter)).collect();
                 l.sort_by_key(|c| c.display_name());
-                l.into_iter().map(|c| (c.id, c.display_name(), if c.phone.is_empty() { c.mobile.clone() } else { c.phone.clone() })).collect()
+                l.into_iter().map(|c| (c.id, c.display_name(), if c.phone.is_empty() { c.mobile.clone() } else { c.phone.clone() }, c.color)).collect()
             };
             egui::ScrollArea::vertical().id_salt("con_scroll").show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 if list.is_empty() {
                     ui.label(RichText::new("（還沒有聯絡人）").color(FAINT));
                 }
-                for (id, name, phone) in list {
+                for (id, name, phone, color) in list {
                     ui.horizontal(|ui| {
                         let mut t = styled(ink(name), &s.data.text.contacts, BODY);
+                        if let Some(c) = rgb(color) {
+                            t = t.color(c);
+                        }
                         if s.selected_contact == Some(id) {
                             t = t.background_color(HIGHLIGHT);
                         }
@@ -1053,6 +1103,7 @@ impl OrganizerApp {
             ui.add_space(8.0);
             egui::ScrollArea::vertical().id_salt("con_form").show(ui, |ui| {
                 let w = ui.available_width() - 90.0;
+                let card_color = rgb(c.color).unwrap_or(card_color);
                 egui::Grid::new("card").num_columns(2).spacing([10.0, 7.0]).show(ui, |ui| {
                     let mut row = |ui: &mut Ui, label: &str, v: &mut String, multi: bool| {
                         ui.label(RichText::new(label).color(FAINT).size(12.5));
@@ -1077,6 +1128,11 @@ impl OrganizerApp {
                     row(ui, "住家地址", &mut c.home_address, true);
                     row(ui, "分類", &mut c.category, false);
                     row(ui, "備註", &mut c.notes, true);
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("顏色").color(FAINT).size(12.5));
+                    changed |= crate::app::color_choice(ui, &mut c.color);
                 });
                 ui.add_space(10.0);
                 if ui.button(RichText::new("刪除這張名片").color(RED_INK)).clicked() {
@@ -1108,7 +1164,7 @@ impl OrganizerApp {
                 if ui.button("＋ 新頁").clicked() {
                     let id = s.data.new_id();
                     let t = now();
-                    s.data.notes.push(Note { id, title: "新頁面".into(), text: String::new(), created: t, modified: t, attachments: vec![] });
+                    s.data.notes.push(Note { id, title: "新頁面".into(), text: String::new(), created: t, modified: t, attachments: vec![], color: None });
                     s.selected_note = Some(id);
                     changed = true;
                 }
@@ -1126,6 +1182,9 @@ impl OrganizerApp {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(format!("{:>2}", i + 1)).color(FAINT).monospace());
                         let mut t = styled(ink(&n.title), &s.data.text.notes, BODY);
+                        if let Some(c) = rgb(n.color) {
+                            t = t.color(c);
+                        }
                         if s.selected_note == Some(n.id) {
                             t = t.background_color(HIGHLIGHT);
                         }
@@ -1185,6 +1244,10 @@ impl OrganizerApp {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("第 {} / {} 頁　建立 {}　修改 {}", idx + 1, total, n.created.format("%Y-%m-%d"), n.modified.format("%Y-%m-%d %H:%M"))).color(FAINT).size(11.5));
             });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("這頁的字色").color(FAINT).size(11.5));
+                changed |= crate::app::color_choice(ui, &mut n.color);
+            });
             if !n.attachments.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("📎").color(FAINT));
@@ -1206,7 +1269,7 @@ impl OrganizerApp {
                     .frame(egui::Frame::NONE)
                     .margin(egui::Margin::ZERO)
                     .font(font.clone())
-                    .text_color(style_color(&note_style, INK))
+                    .text_color(rgb(n.color).unwrap_or(style_color(&note_style, INK)))
                     .lock_focus(true)
                     .desired_width(avail.x)
                     .min_size(vec2(avail.x, avail.y.max(200.0)))
@@ -1304,7 +1367,11 @@ impl OrganizerApp {
                                 Some(n) => format!("{}日　{}（{} 週年）", a.day, a.title, n),
                                 None => format!("{}日　{}", a.day, a.title),
                             };
-                            if ink_link(ui, styled(ink(txt), &s.data.text.anniv, BODY)).clicked() {
+                            let mut t = styled(ink(txt), &s.data.text.anniv, BODY);
+                            if let Some(c) = rgb(a.color) {
+                                t = t.color(c);
+                            }
+                            if ink_link(ui, t).clicked() {
                                 edit = Some(a.clone());
                             }
                         }
@@ -1313,7 +1380,7 @@ impl OrganizerApp {
             });
         }
         if add {
-            self.anniv_form = Some(AnnivForm { id: None, title: String::new(), date: today().to_string(), yearly: true, error: String::new() });
+            self.anniv_form = Some(AnnivForm { id: None, title: String::new(), date: today().to_string(), yearly: true, color: None, error: String::new() });
         }
         if let Some(a) = edit {
             let y = a.year.unwrap_or(year);
@@ -1322,6 +1389,7 @@ impl OrganizerApp {
                 title: a.title.clone(),
                 date: NaiveDate::from_ymd_opt(y, a.month, a.day).map(|d| d.to_string()).unwrap_or_default(),
                 yearly: a.yearly,
+                color: a.color,
                 error: String::new(),
             });
         }

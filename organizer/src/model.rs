@@ -578,7 +578,7 @@ mod tests {
         let a = d.events.iter().find(|e| e.uid == "a@google").unwrap().clone();
         assert_eq!(a.remind, Some(15));
         assert_eq!(a.remind_at(), Some(at(10) - chrono::Duration::minutes(15)));
-        d.sub_marks.insert(a.mark_key().unwrap(), Mark { important: true, custom_remind: true, remind: Some(60) });
+        d.sub_marks.insert(a.mark_key().unwrap(), Mark { important: true, custom_remind: true, remind: Some(60), color: None });
         apply_feed(&mut d, 7, &occ); // refresh recreates the events
         let a = d.events.iter().find(|e| e.uid == "a@google").unwrap();
         let b = d.events.iter().find(|e| e.uid == "b@google").unwrap();
@@ -591,7 +591,7 @@ mod tests {
 
     #[test]
     fn anniversary_next() {
-        let a = Anniversary { id: 1, title: "x".into(), month: 2, day: 29, year: Some(2000), yearly: true };
+        let a = Anniversary { id: 1, title: "x".into(), month: 2, day: 29, year: Some(2000), yearly: true, color: None };
         let n = a.next_on_or_after(NaiveDate::from_ymd_opt(2023, 3, 1).unwrap()).unwrap();
         assert_eq!(n, NaiveDate::from_ymd_opt(2024, 2, 29).unwrap());
         assert!(a.falls_on(NaiveDate::from_ymd_opt(2024, 2, 29).unwrap()));
@@ -606,7 +606,7 @@ mod tests {
     fn events_on_spans() {
         let mut d = Data::default();
         let day = |n| NaiveDate::from_ymd_opt(2024, 1, n).unwrap();
-        d.events.push(Event { id: 1, title: "trip".into(), date: day(1), start: None, end_date: day(3), end: None, notes: String::new(), category: String::new(), source: None, important: false, remind: None, uid: String::new() });
+        d.events.push(Event { id: 1, title: "trip".into(), date: day(1), start: None, end_date: day(3), end: None, notes: String::new(), category: String::new(), source: None, important: false, remind: None, uid: String::new(), color: None });
         assert_eq!(d.events_on(day(2)).len(), 1);
         assert_eq!(d.events_on(day(4)).len(), 0);
     }
@@ -615,7 +615,7 @@ mod tests {
     fn json_roundtrip() {
         let mut d = Data::default();
         let id = d.new_id();
-        d.notes.push(Note { id, title: "t".into(), text: "中文".into(), created: now(), modified: now(), attachments: vec![] });
+        d.notes.push(Note { id, title: "t".into(), text: "中文".into(), created: now(), modified: now(), attachments: vec![], color: None });
         let s = serde_json::to_string(&d).unwrap();
         let back: Data = serde_json::from_str(&s).unwrap();
         assert_eq!(back, d);
